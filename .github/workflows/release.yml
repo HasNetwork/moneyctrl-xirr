@@ -1,0 +1,45 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check and run tests
+        run: |
+          node --check mc-xirr-extension/content.js
+          node --check mc-xirr-extension/background.js
+          node --test tests/content.test.js
+
+      - name: Package extension zip
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./mc-xirr-extension/manifest.json').version")
+          ZIP_NAME="mc-xirr-extension-v${VERSION}.zip"
+          zip -r "${ZIP_NAME}" mc-xirr-extension
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.pkg.outputs.version) }}
+          name: "Moneycontrol Portfolio XIRR v${{ steps.pkg.outputs.version }}"
+          files: ${{ steps.pkg.outputs.zip_name }}
+          generate_release_notes: true

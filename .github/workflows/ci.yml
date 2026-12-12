@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check extension scripts
+        run: |
+          node --check mc-xirr-extension/content.js
+          node --check mc-xirr-extension/background.js
+
+      - name: Run unit and DOM tests
+        run: node --test tests/content.test.js
