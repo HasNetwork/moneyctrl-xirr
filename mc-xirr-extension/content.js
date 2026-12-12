@@ -7,6 +7,13 @@
   const EXPAND_DELAY_MS = 200;
   const CLASSIC_POLL_INTERVAL_MS = 120;
   const CLASSIC_POLL_TIMEOUT_MS = 3000;
+  const FETCH_CONCURRENCY = 6;
+  const WORKER_STAGGER_MS = 60;
+  const RETRY_BACKOFF_MS = 600;
+  const DOM_FLUSH_INTERVAL_MS = 250;
+  const STORAGE_KEY = "mc_xirr_cache_v1";
+  const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+  const MAX_CACHE_ENTRIES = 1000;
 
   const MONTHS = {
     jan: 0,
@@ -558,7 +565,7 @@
   const V4_OUTFLOW_RE = /^(buy|purchase|ipo|rights|sip|switch\s*in|allotment)/i;
   const V4_INFLOW_RE = /^(sell|sale|redemption|dividend|switch\s*out|buyback)/i;
 
-  function parseV4TransactionTable(table, latestValue, today) {
+  function parseV4HistoricalFlows(table) {
     if (!table) return [];
     const rows = getDirectRows(table);
     const headerIndex = rows.findIndex((r) => {
@@ -583,7 +590,7 @@
     const aIdx = amtIdx >= 0 ? amtIdx : 3;
     const minCells = Math.max(dIdx, tIdx, Math.min(nIdx, aIdx)) + 1;
 
-    const cashFlows = [];
+    const txFlows = [];
     for (let i = headerIndex + 1; i < rows.length; i++) {
       const row = rows[i];
       if (row.closest("tfoot")) continue;
@@ -602,12 +609,17 @@
       if (Number.isNaN(rawAmt) || rawAmt <= 0) continue;
 
       if (V4_OUTFLOW_RE.test(typeText)) {
-        cashFlows.push({ amount: -Math.abs(rawAmt), date });
+        txFlows.push({ amount: -Math.abs(rawAmt), date });
       } else if (V4_INFLOW_RE.test(typeText)) {
-        cashFlows.push({ amount: Math.abs(rawAmt), date });
+        txFlows.push({ amount: Math.abs(rawAmt), date });
       }
     }
 
+    return txFlows;
+  }
+
+  function parseV4TransactionTable(table, latestValue, today) {
+    const cashFlows = parseV4HistoricalFlows(table);
     if (
       typeof latestValue === "number" &&
       Number.isFinite(latestValue) &&
@@ -615,7 +627,6 @@
     ) {
       cashFlows.push({ amount: latestValue, date: today });
     }
-
     return cashFlows;
   }
 
@@ -679,12 +690,21 @@
     });
 
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
 
     const rawText = await res.text();
     const html = extractHtmlFromAjaxResponse(rawText);
-    if (!html) return { cashFlows: [], transactionCount: 0 };
+    if (!html) {
+      return {
+        cashFlows: [],
+        txFlows: [],
+        fallbackLatestVal: latestValue > 0 ? latestValue : 0,
+        transactionCount: 0,
+      };
+    }
 
     const parsedDoc =
       typeof parseHtml === "function"
@@ -698,11 +718,29 @@
         return txt.includes("date") && txt.includes("type");
       });
 
-    if (!table) return { cashFlows: [], transactionCount: 0 };
+    if (!table) {
+      return {
+        cashFlows: [],
+        txFlows: [],
+        fallbackLatestVal: latestValue > 0 ? latestValue : 0,
+        transactionCount: 0,
+      };
+    }
 
-    const cashFlows = parseV4TransactionTable(table, latestValue, today);
+    const txFlows = parseV4HistoricalFlows(table);
+    const fallbackLatestVal =
+      typeof latestValue === "number" &&
+      Number.isFinite(latestValue) &&
+      latestValue > 0
+        ? latestValue
+        : 0;
+    const cashFlows = buildLiveCashFlows(
+      { txFlows, fallbackLatestVal },
+      latestValue,
+      today
+    );
     const txRows = Math.max(0, getDirectRows(table).length - 1);
-    return { cashFlows, transactionCount: txRows };
+    return { cashFlows, txFlows, fallbackLatestVal, transactionCount: txRows };
   }
 
   // --- 5. Classic Sub-Table Parsing & Auto-Expand ---
@@ -741,6 +779,41 @@
       amountIdx: amountIdx >= 0 ? amountIdx : defaults.amountIdx,
       valueIdx: valueIdx >= 0 ? valueIdx : defaults.valueIdx,
     };
+  }
+
+  function extractClassicHistoricalLots(subTable) {
+    const subRows = getDirectRows(subTable);
+    const headerIndex = subRows.findIndex((r) =>
+      CLASSIC_INV_DATE_RE.test(normalizeText(getText(r)))
+    );
+    if (headerIndex < 0) return { txFlows: [], fallbackLatestVal: 0 };
+
+    const { dateIdx, amountIdx, valueIdx } = resolveSubTableColumns(subTable);
+    const minCells = Math.max(dateIdx, amountIdx, valueIdx) + 1;
+    const txFlows = [];
+    let fallbackLatestVal = 0;
+
+    for (let i = headerIndex + 1; i < subRows.length; i++) {
+      const sRow = subRows[i];
+      if (sRow.closest("tfoot")) continue;
+      const cells = sRow.cells;
+      if (!cells || cells.length < minCells) continue;
+
+      const invDate = parseDate(getText(cells[dateIdx]));
+      if (!invDate) continue;
+
+      const invAmount = getPrimaryCellNumber(cells[amountIdx]);
+      const latestVal = getPrimaryCellNumber(cells[valueIdx]);
+
+      if (!Number.isNaN(invAmount) && invAmount > 0) {
+        txFlows.push({ amount: -invAmount, date: invDate });
+      }
+      if (!Number.isNaN(latestVal) && latestVal > 0) {
+        fallbackLatestVal += latestVal;
+      }
+    }
+
+    return { txFlows, fallbackLatestVal };
   }
 
   function extractSubTableCashFlows(subTable, today) {
@@ -836,11 +909,15 @@
     });
 
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
 
     const html = await res.text();
-    if (!html || !html.trim()) return { cashFlows: [] };
+    if (!html || !html.trim()) {
+      return { cashFlows: [], txFlows: [], fallbackLatestVal: 0 };
+    }
 
     const parsedDoc =
       typeof parseHtml === "function"
@@ -857,8 +934,16 @@
       subTable = pickInnermostTable(matches);
     }
 
-    if (!subTable) return { cashFlows: [] };
-    return { cashFlows: extractSubTableCashFlows(subTable, today) };
+    if (!subTable) {
+      return { cashFlows: [], txFlows: [], fallbackLatestVal: 0 };
+    }
+    const { txFlows, fallbackLatestVal } = extractClassicHistoricalLots(subTable);
+    const cashFlows = buildLiveCashFlows(
+      { txFlows, fallbackLatestVal },
+      fallbackLatestVal,
+      today
+    );
+    return { cashFlows, txFlows, fallbackLatestVal };
   }
 
   const UNSAFE_WORDS_RE =
@@ -926,9 +1011,11 @@
     return null;
   }
 
-  // --- 6. Cache, DOM Injection & Floating Badge ---
+  // --- 6. Cache, Parallel Worker Pool, DOM Injection & Floating Badge ---
 
   const stockCashFlowCache = new Map();
+  let cacheSaveTimer = null;
+  let updateInfo = null;
 
   let autoJobState = {
     running: false,
@@ -940,14 +1027,237 @@
   };
   let badgeMinimized = false;
 
-  function clearCache() {
+  function getDefaultStorage() {
+    try {
+      if (typeof window === "undefined" || typeof document === "undefined") {
+        return null;
+      }
+      return window.localStorage || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function buildLiveCashFlows(entry, liveLatestVal, today) {
+    const txFlows = Array.isArray(entry && entry.txFlows) ? entry.txFlows : [];
+    const effectiveVal =
+      typeof liveLatestVal === "number" &&
+      Number.isFinite(liveLatestVal) &&
+      liveLatestVal > 0
+        ? liveLatestVal
+        : entry &&
+            typeof entry.fallbackLatestVal === "number" &&
+            Number.isFinite(entry.fallbackLatestVal) &&
+            entry.fallbackLatestVal > 0
+          ? entry.fallbackLatestVal
+          : 0;
+
+    const flows = txFlows.map((cf) => ({ amount: cf.amount, date: cf.date }));
+    if (effectiveVal > 0) {
+      flows.push({ amount: effectiveVal, date: today });
+    }
+    return flows;
+  }
+
+  function loadPersistentCache(storage) {
+    const store = storage || getDefaultStorage();
+    if (!store || typeof store.getItem !== "function") return 0;
+
+    try {
+      const raw = store.getItem(STORAGE_KEY);
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw);
+      const entries = parsed && Array.isArray(parsed.entries) ? parsed.entries : [];
+      const now = Date.now();
+      let loaded = 0;
+
+      for (const pair of entries) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [key, entry] = pair;
+        if (typeof key !== "string" || !entry || typeof entry !== "object") continue;
+        if (entry.status === "error") continue;
+        if (
+          typeof entry.updatedAt !== "number" ||
+          now - entry.updatedAt > CACHE_TTL_MS
+        ) {
+          continue;
+        }
+
+        const txFlows = [];
+        if (Array.isArray(entry.txFlows)) {
+          for (const cf of entry.txFlows) {
+            if (
+              !cf ||
+              typeof cf.amount !== "number" ||
+              !Number.isFinite(cf.amount) ||
+              typeof cf.dateMs !== "number" ||
+              !Number.isFinite(cf.dateMs)
+            ) {
+              continue;
+            }
+            const d = new Date(cf.dateMs);
+            if (!Number.isNaN(d.getTime())) {
+              txFlows.push({ amount: cf.amount, date: d });
+            }
+          }
+        }
+
+        const fallbackLatestVal =
+          typeof entry.fallbackLatestVal === "number" &&
+          Number.isFinite(entry.fallbackLatestVal)
+            ? entry.fallbackLatestVal
+            : 0;
+
+        stockCashFlowCache.set(key, {
+          txFlows,
+          fallbackLatestVal,
+          status: entry.status === "ok" ? "ok" : "unavailable",
+          updatedAt: entry.updatedAt,
+        });
+        loaded++;
+      }
+
+      return loaded;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function savePersistentCache(storage) {
+    const store = storage || getDefaultStorage();
+    if (!store || typeof store.setItem !== "function") return false;
+
+    try {
+      const now = Date.now();
+      const serializable = [];
+      for (const [key, entry] of stockCashFlowCache.entries()) {
+        if (!entry || entry.status === "error") continue;
+        if (
+          typeof entry.updatedAt !== "number" ||
+          now - entry.updatedAt > CACHE_TTL_MS
+        ) {
+          continue;
+        }
+        const txFlows = Array.isArray(entry.txFlows)
+          ? entry.txFlows
+              .filter(
+                (cf) =>
+                  cf &&
+                  typeof cf.amount === "number" &&
+                  Number.isFinite(cf.amount) &&
+                  cf.date instanceof Date &&
+                  !Number.isNaN(cf.date.getTime())
+              )
+              .map((cf) => ({ amount: cf.amount, dateMs: cf.date.getTime() }))
+          : [];
+
+        serializable.push([
+          key,
+          {
+            txFlows,
+            fallbackLatestVal: entry.fallbackLatestVal || 0,
+            status: entry.status === "ok" ? "ok" : "unavailable",
+            updatedAt: entry.updatedAt,
+          },
+        ]);
+      }
+
+      serializable.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+      const trimmed = serializable.slice(0, MAX_CACHE_ENTRIES);
+      store.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ v: 1, entries: trimmed })
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function scheduleCacheSave(storage) {
+    if (cacheSaveTimer) clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = setTimeout(() => {
+      cacheSaveTimer = null;
+      savePersistentCache(storage);
+    }, 400);
+  }
+
+  function clearCache(options = {}) {
     stockCashFlowCache.clear();
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = null;
+    }
     autoJobState.running = false;
     autoJobState.cancelled = false;
     autoJobState.stoppedByUser = false;
     autoJobState.progressText = "";
     autoJobState.statusNote = "";
     autoJobState.autoStartedSignature = "";
+
+    const store = options.storage || getDefaultStorage();
+    if (store && typeof store.removeItem === "function") {
+      try {
+        store.removeItem(STORAGE_KEY);
+      } catch (_) {}
+    }
+  }
+
+  async function runWorkerPool(items, workerFn, options = {}) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const concurrency = Math.max(
+      1,
+      Math.min(options.concurrency || FETCH_CONCURRENCY, items.length)
+    );
+    const staggerMs =
+      options.staggerMs !== undefined ? options.staggerMs : WORKER_STAGGER_MS;
+    const isCancelled =
+      typeof options.isCancelled === "function"
+        ? options.isCancelled
+        : () => false;
+    const onProgress =
+      typeof options.onProgress === "function" ? options.onProgress : null;
+
+    let nextIdx = 0;
+    let completed = 0;
+
+    async function worker() {
+      while (nextIdx < items.length && !isCancelled()) {
+        const idx = nextIdx++;
+        await workerFn(items[idx], idx);
+        completed++;
+        if (onProgress) onProgress(completed, items.length);
+        if (nextIdx < items.length && !isCancelled() && staggerMs > 0) {
+          await sleep(staggerMs);
+        }
+      }
+    }
+
+    const workers = [];
+    for (let w = 0; w < concurrency; w++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+  }
+
+  async function fetchWithRetry(fn, retries = 1, backoffMs = RETRY_BACKOFF_MS) {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        const status = err && err.status;
+        const retryable =
+          status === undefined || status === 429 || (status >= 500 && status < 600);
+        if (attempt < retries && retryable) {
+          if (backoffMs > 0) await sleep(backoffMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   function setStyleImportant(el, prop, value) {
@@ -1023,7 +1333,7 @@
 
       const actionRow = doc.createElement("div");
       actionRow.style.cssText =
-        "display:flex;align-items:center;gap:8px;margin-top:8px;";
+        "display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px;";
 
       const expandBtn = doc.createElement("button");
       expandBtn.type = "button";
@@ -1036,6 +1346,14 @@
       });
       actionRow.appendChild(expandBtn);
 
+      const updateLink = doc.createElement("a");
+      updateLink.className = "mc-xirr-update-link";
+      updateLink.target = "_blank";
+      updateLink.rel = "noopener noreferrer";
+      updateLink.style.cssText =
+        "display:none;background:rgba(255,255,255,0.2);color:#fff;text-decoration:none;border-radius:6px;padding:5px 8px;font:600 11px/1.2 sans-serif;";
+      actionRow.appendChild(updateLink);
+
       bodyEl.appendChild(actionRow);
 
       badge.appendChild(topRow);
@@ -1047,6 +1365,7 @@
     const valueEl = badge.querySelector(".mc-xirr-badge-value");
     const subEl = badge.querySelector(".mc-xirr-badge-sub");
     const expandBtn = badge.querySelector(".mc-xirr-expand-btn");
+    const updateLink = badge.querySelector(".mc-xirr-update-link");
 
     const nextValueText = `Portfolio XIRR: ${state.formattedXIRR}`;
     if (valueEl && valueEl.textContent !== nextValueText) {
@@ -1092,6 +1411,25 @@
       expandBtn.disabled = shouldDisable;
       expandBtn.style.opacity = shouldDisable ? "0.6" : "1";
       expandBtn.style.cursor = shouldDisable ? "default" : "pointer";
+    }
+
+    if (updateLink) {
+      if (updateInfo && updateInfo.updateAvailable && updateInfo.latestVersion) {
+        const nextHref =
+          updateInfo.releaseUrl ||
+          "https://github.com/HasNetwork/moneyctrl-xirr/releases";
+        const nextTxt = `Update v${updateInfo.latestVersion} ↗`;
+        if (updateLink.getAttribute("href") !== nextHref) {
+          updateLink.setAttribute("href", nextHref);
+        }
+        if (updateLink.textContent !== nextTxt) {
+          updateLink.textContent = nextTxt;
+        }
+        updateLink.title = "New release available on GitHub";
+        updateLink.style.display = "inline-block";
+      } else {
+        updateLink.style.display = "none";
+      }
     }
 
     updateBadgeBodyVisibility(badge);
@@ -1143,50 +1481,70 @@
     autoJobState.progressText = `0/${targets.length}`;
     injectXIRR({ doc, today });
 
+    let lastFlush = 0;
+    const retryBackoffMs =
+      options.retryBackoffMs !== undefined ? options.retryBackoffMs : RETRY_BACKOFF_MS;
+
     try {
-      for (let i = 0; i < targets.length; i++) {
-        if (autoJobState.cancelled) break;
-        const target = targets[i];
-        autoJobState.progressText = `${i + 1}/${targets.length}`;
-        injectXIRR({ doc, today });
-
-        try {
-          const { cashFlows } = await fetchV4StockCashFlows({
-            doc,
-            assetId: target.assetId,
-            accountId,
-            latestValue: target.latestValue,
-            today,
-            fetchImpl: options.fetchImpl,
-            parseHtml: options.parseHtml,
-          });
-          const xirr =
-            cashFlows.length >= 2 ? calculateXIRR(cashFlows) : null;
-          stockCashFlowCache.set(target.stockKey, {
-            cashFlows,
-            xirr,
-            status: xirr !== null ? "ok" : "unavailable",
-            updatedAt: Date.now(),
-          });
-        } catch (err) {
-          stockCashFlowCache.set(target.stockKey, {
-            cashFlows: [],
-            xirr: null,
-            status: "error",
-            errorMessage: err && err.message ? err.message : "Fetch failed",
-            updatedAt: Date.now(),
-          });
+      await runWorkerPool(
+        targets,
+        async (target) => {
+          try {
+            const { txFlows, fallbackLatestVal } = await fetchWithRetry(
+              () =>
+                fetchV4StockCashFlows({
+                  doc,
+                  assetId: target.assetId,
+                  accountId,
+                  latestValue: target.latestValue,
+                  today,
+                  fetchImpl: options.fetchImpl,
+                  parseHtml: options.parseHtml,
+                }),
+              1,
+              retryBackoffMs
+            );
+            const liveFlows = buildLiveCashFlows(
+              { txFlows, fallbackLatestVal },
+              target.latestValue,
+              today
+            );
+            const xirr = liveFlows.length >= 2 ? calculateXIRR(liveFlows) : null;
+            stockCashFlowCache.set(target.stockKey, {
+              txFlows,
+              fallbackLatestVal,
+              status: xirr !== null ? "ok" : "unavailable",
+              updatedAt: Date.now(),
+            });
+          } catch (err) {
+            stockCashFlowCache.set(target.stockKey, {
+              txFlows: [],
+              fallbackLatestVal: 0,
+              status: "error",
+              errorMessage: err && err.message ? err.message : "Fetch failed",
+              updatedAt: Date.now(),
+            });
+          }
+        },
+        {
+          concurrency: options.concurrency,
+          staggerMs: options.staggerMs,
+          isCancelled: () => autoJobState.cancelled,
+          onProgress: (completed, total) => {
+            autoJobState.progressText = `${completed}/${total}`;
+            const now = Date.now();
+            if (now - lastFlush >= DOM_FLUSH_INTERVAL_MS || completed === total) {
+              lastFlush = now;
+              injectXIRR({ doc, today });
+            }
+          },
         }
-
-        injectXIRR({ doc, today });
-        if (i < targets.length - 1 && !autoJobState.cancelled) {
-          await sleep(EXPAND_DELAY_MS);
-        }
-      }
+      );
     } finally {
       autoJobState.running = false;
       autoJobState.cancelled = false;
       autoJobState.progressText = "";
+      savePersistentCache(options.storage);
       injectXIRR({ doc, today });
     }
   }
@@ -1220,50 +1578,70 @@
     autoJobState.progressText = `0/${targets.length}`;
     injectXIRR({ doc, today });
 
+    let lastFlush = 0;
+    const retryBackoffMs =
+      options.retryBackoffMs !== undefined ? options.retryBackoffMs : RETRY_BACKOFF_MS;
+
     try {
-      for (let i = 0; i < targets.length; i++) {
-        if (autoJobState.cancelled) break;
-        const target = targets[i];
-        autoJobState.progressText = `${i + 1}/${targets.length}`;
-        injectXIRR({ doc, today });
-
-        try {
-          const { cashFlows } = await fetchClassicStockCashFlows({
-            doc,
-            scid: target.scid,
-            mcuid,
-            userAccount,
-            today,
-            fetchImpl: options.fetchImpl,
-            parseHtml: options.parseHtml,
-          });
-          const xirr =
-            cashFlows.length >= 2 ? calculateXIRR(cashFlows) : null;
-          stockCashFlowCache.set(target.stockKey, {
-            cashFlows,
-            xirr,
-            status: xirr !== null ? "ok" : "unavailable",
-            updatedAt: Date.now(),
-          });
-        } catch (err) {
-          stockCashFlowCache.set(target.stockKey, {
-            cashFlows: [],
-            xirr: null,
-            status: "error",
-            errorMessage: err && err.message ? err.message : "Fetch failed",
-            updatedAt: Date.now(),
-          });
+      await runWorkerPool(
+        targets,
+        async (target) => {
+          try {
+            const { txFlows, fallbackLatestVal } = await fetchWithRetry(
+              () =>
+                fetchClassicStockCashFlows({
+                  doc,
+                  scid: target.scid,
+                  mcuid,
+                  userAccount,
+                  today,
+                  fetchImpl: options.fetchImpl,
+                  parseHtml: options.parseHtml,
+                }),
+              1,
+              retryBackoffMs
+            );
+            const liveFlows = buildLiveCashFlows(
+              { txFlows, fallbackLatestVal },
+              fallbackLatestVal,
+              today
+            );
+            const xirr = liveFlows.length >= 2 ? calculateXIRR(liveFlows) : null;
+            stockCashFlowCache.set(target.stockKey, {
+              txFlows,
+              fallbackLatestVal,
+              status: xirr !== null ? "ok" : "unavailable",
+              updatedAt: Date.now(),
+            });
+          } catch (err) {
+            stockCashFlowCache.set(target.stockKey, {
+              txFlows: [],
+              fallbackLatestVal: 0,
+              status: "error",
+              errorMessage: err && err.message ? err.message : "Fetch failed",
+              updatedAt: Date.now(),
+            });
+          }
+        },
+        {
+          concurrency: options.concurrency,
+          staggerMs: options.staggerMs,
+          isCancelled: () => autoJobState.cancelled,
+          onProgress: (completed, total) => {
+            autoJobState.progressText = `${completed}/${total}`;
+            const now = Date.now();
+            if (now - lastFlush >= DOM_FLUSH_INTERVAL_MS || completed === total) {
+              lastFlush = now;
+              injectXIRR({ doc, today });
+            }
+          },
         }
-
-        injectXIRR({ doc, today });
-        if (i < targets.length - 1 && !autoJobState.cancelled) {
-          await sleep(EXPAND_DELAY_MS);
-        }
-      }
+      );
     } finally {
       autoJobState.running = false;
       autoJobState.cancelled = false;
       autoJobState.progressText = "";
+      savePersistentCache(options.storage);
       injectXIRR({ doc, today });
     }
   }
@@ -1310,6 +1688,7 @@
         for (const key of Array.from(stockCashFlowCache.keys())) {
           if (key.startsWith(prefix)) stockCashFlowCache.delete(key);
         }
+        savePersistentCache(options.storage);
       }
       autoJobState.autoStartedSignature = "";
       await loadAllV4XIRR(doc, options);
@@ -1340,6 +1719,7 @@
         for (const key of Array.from(stockCashFlowCache.keys())) {
           if (key.startsWith(prefix)) stockCashFlowCache.delete(key);
         }
+        savePersistentCache(options.storage);
       }
       autoJobState.autoStartedSignature = "";
       await loadAllClassicXIRR(doc, options);
@@ -1427,6 +1807,7 @@
       mode === "v4"
         ? getAccountId(doc)
         : getClassicContext(doc).userAccount;
+    const lvIdx = resolveMainLatestValueIndex(headerRow, mode);
     const v4HiddenIndices =
       mode === "v4" ? findV4HiddenColumnIndices(headerRow) : [];
 
@@ -1504,15 +1885,16 @@
               }
             }
 
-            const liveCashFlows = extractSubTableCashFlows(subTable, today);
-            if (liveCashFlows.length >= 2) {
-              const xirr = calculateXIRR(liveCashFlows);
+            const { txFlows, fallbackLatestVal } =
+              extractClassicHistoricalLots(subTable);
+            if (txFlows.length >= 1) {
               stockCashFlowCache.set(stockKey, {
-                cashFlows: liveCashFlows,
-                xirr,
-                status: xirr !== null ? "ok" : "unavailable",
+                txFlows,
+                fallbackLatestVal,
+                status: "ok",
                 updatedAt: Date.now(),
               });
+              scheduleCacheSave(options.storage);
             }
           }
         } else {
@@ -1538,17 +1920,7 @@
 
         const cached = stockCashFlowCache.get(stockKey);
         if (cached) {
-          if (cached.status === "ok" && cached.xirr !== null) {
-            loadedStocks++;
-            for (const cf of cached.cashFlows) portfolioCashFlows.push(cf);
-            const color = cached.xirr >= 0 ? "#137333" : "#c5221f";
-            setCellState(
-              xirrCell,
-              formatXIRR(cached.xirr),
-              color,
-              "Annualized XIRR"
-            );
-          } else if (cached.status === "error") {
+          if (cached.status === "error") {
             setCellState(
               xirrCell,
               "—",
@@ -1556,14 +1928,33 @@
               `Failed to load history: ${cached.errorMessage || "unknown error"}`
             );
           } else {
+            const liveLatestVal =
+              row.cells && row.cells[lvIdx]
+                ? getPrimaryCellNumber(row.cells[lvIdx])
+                : NaN;
+            const liveFlows = buildLiveCashFlows(cached, liveLatestVal, today);
+            const liveXirr =
+              liveFlows.length >= 2 ? calculateXIRR(liveFlows) : null;
+
             loadedStocks++;
-            for (const cf of cached.cashFlows) portfolioCashFlows.push(cf);
-            setCellState(
-              xirrCell,
-              "—",
-              "#5f6368",
-              "XIRR unavailable (same-day or non-convergent cash flows)"
-            );
+            for (const cf of liveFlows) portfolioCashFlows.push(cf);
+
+            if (liveXirr !== null) {
+              const color = liveXirr >= 0 ? "#137333" : "#c5221f";
+              setCellState(
+                xirrCell,
+                formatXIRR(liveXirr),
+                color,
+                "Annualized XIRR"
+              );
+            } else {
+              setCellState(
+                xirrCell,
+                "—",
+                "#5f6368",
+                "XIRR unavailable (same-day or non-convergent cash flows)"
+              );
+            }
           }
           continue;
         }
@@ -1702,9 +2093,26 @@
       }
     });
 
+    loadPersistentCache();
     resumeObserver();
     runInject();
     setTimeout(runInject, 1000);
+
+    if (
+      typeof chrome !== "undefined" &&
+      chrome.runtime &&
+      typeof chrome.runtime.sendMessage === "function"
+    ) {
+      try {
+        chrome.runtime.sendMessage({ type: "MC_XIRR_CHECK_UPDATE" }, (resp) => {
+          if (chrome.runtime.lastError) return;
+          if (resp && resp.updateAvailable) {
+            updateInfo = resp;
+            runInject();
+          }
+        });
+      } catch (_) {}
+    }
   }
 
   // --- 8. CommonJS Export Guard for Automated Node Tests ---
@@ -1730,12 +2138,19 @@
       getClassicContext,
       getStockKey,
       resolveMainLatestValueIndex,
+      parseV4HistoricalFlows,
       parseV4TransactionTable,
       fetchV4StockCashFlows,
       resolveSubTableColumns,
+      extractClassicHistoricalLots,
       extractSubTableCashFlows,
       findClassicSubTable,
       fetchClassicStockCashFlows,
+      runWorkerPool,
+      buildLiveCashFlows,
+      loadPersistentCache,
+      savePersistentCache,
+      loadAllV4XIRR,
       loadAllClassicXIRR,
       isSafeExpandElement,
       findExpandControl,

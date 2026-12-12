@@ -19,3 +19,6 @@ Build a zero-dependency Manifest V3 Chrome Extension inside `mc-xirr-extension/`
 - [2-2: Expanded Tests for V4 & Classic Accordion Cache](PLAN/2-2.md)
 - [3-1: Classic Nested `table.dtl` Fix & Direct `disp_stock_div.php` Fetching](PLAN/3-1.md)
 - [3-2: Classic Nested-Table & API Tests + Verification](PLAN/3-2.md)
+- [4-1: Parallel Worker Pool & Persistent `localStorage` Cache](PLAN/4-1.md)
+- [4-2: GitHub Update Service Worker (`background.js`) & Tests](PLAN/4-2.md)
+- [4-3: GitHub Workflows (`ci.yml`, `release.yml`), `README.md`, & `update.ps1`](PLAN/4-3.md)

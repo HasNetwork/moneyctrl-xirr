@@ -335,7 +335,7 @@ function buildPortfolioDoc({
     el(doc, "td", { text: "2,000" }),
     el(doc, "td", { text: "480" }),
     el(doc, "td", { text: "20,000" }),
-    el(doc, "td", { text: "40,000" }),
+    el(doc, "td", { text: "20,000" }),
   ]);
 
   const tbodyRows = [stock1Row];
@@ -916,7 +916,7 @@ describe("Classic accordion retraction cache and header normalization", () => {
       el(doc, "td", { text: "2,000" }),
       el(doc, "td", { text: "100" }),
       el(doc, "td", { text: "20,000" }),
-      el(doc, "td", { text: "40,000" }),
+      el(doc, "td", { text: "20,000" }),
     ]);
     const sub1 = makeSubTable(
       doc,
@@ -934,7 +934,7 @@ describe("Classic accordion retraction cache and header normalization", () => {
       el(doc, "td", { text: "1,400" }),
       el(doc, "td", { text: "-50" }),
       el(doc, "td", { text: "1,000" }),
-      el(doc, "td", { text: "15,000" }),
+      el(doc, "td", { text: "20,000" }),
     ]);
 
     const tbody = el(doc, "tbody", {}, [stock1Row, detail1Row, stock2Row]);
