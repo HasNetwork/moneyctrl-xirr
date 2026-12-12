@@ -1483,6 +1483,11 @@
         setStyleImportant(xirrCell, "display", "table-cell");
 
         const stockKey = getStockKey(row, mode, accountId);
+        const classicMeta =
+          mode === "classic" ? extractClassicStockMeta(row) : null;
+        if (classicMeta && classicMeta.scid && classicMeta.typeid === 1) {
+          hasClassicApi = true;
+        }
 
         if (mode === "classic") {
           const expanded = findClassicSubTable(directRows, i, headerRow);

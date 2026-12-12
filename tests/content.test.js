@@ -969,3 +969,189 @@ describe("Classic accordion retraction cache and header normalization", () => {
     assert.equal(r2.formattedXIRR, "+100.00%");
   });
 });
+
+describe("Classic (/bestportfolio) real portTble, nested table.dtl, and disp_stock_div.php fetching", () => {
+  function buildNestedDtl(doc) {
+    // Real Moneycontrol Classic sub-table uses <td><strong>Inv. Date</strong></td> (not <th>)
+    // and may include a Total footer row with empty Inv. Date
+    const dtl = el(doc, "table", { class: "dtl" }, [
+      el(doc, "tbody", {}, [
+        el(doc, "tr", {}, [
+          el(doc, "td", { text: "Transact" }),
+          el(doc, "td", { text: "Quantity" }),
+          el(doc, "td", { text: "Inv. Price" }),
+          el(doc, "td", { text: "Inv. Date" }),
+          el(doc, "td", { text: "Inv. Amount" }),
+          el(doc, "td", { text: "Day's Gain%" }),
+          el(doc, "td", { text: "Overall Gain" }),
+          el(doc, "td", { text: "Latest Value" }),
+          el(doc, "td", { text: "Delete" }),
+        ]),
+        el(doc, "tr", {}, [
+          el(doc, "td", { text: "Edit / Sell" }),
+          el(doc, "td", { text: "10" }),
+          el(doc, "td", { text: "1,000" }),
+          el(doc, "td", { text: "01/01/2023" }),
+          el(doc, "td", { text: "10,000" }),
+          el(doc, "td", { text: "0 (0%)" }),
+          el(doc, "td", { text: "10,000 (+100%)" }),
+          el(doc, "td", { text: "20,000" }),
+          el(doc, "td", { text: "" }),
+        ]),
+        el(doc, "tr", {}, [
+          el(doc, "td", { text: "Total" }),
+          el(doc, "td", { text: "10" }),
+          el(doc, "td", { text: "" }),
+          el(doc, "td", { text: "" }),
+          el(doc, "td", { text: "10,000" }),
+          el(doc, "td", { text: "" }),
+          el(doc, "td", { text: "10,000" }),
+          el(doc, "td", { text: "20,000" }),
+          el(doc, "td", { text: "" }),
+        ]),
+      ]),
+    ]);
+
+    // Wrapped 3 tables deep just like Moneycontrol's disp_stock_div.php output
+    return el(doc, "table", {}, [
+      el(doc, "tbody", {}, [
+        el(doc, "tr", {}, [
+          el(doc, "td", { class: "transAct" }, [
+            el(doc, "table", {}, [
+              el(doc, "tbody", {}, [
+                el(doc, "tr", {}, [
+                  el(doc, "td", {}, [
+                    el(doc, "form", { name: "delstk_frm", id: "delstk_frm" }, [dtl]),
+                  ]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+  }
+
+  function buildRealClassicDoc({ includeExpanded = true } = {}) {
+    const doc = new MockDocument();
+
+    const ua = el(doc, "input", { id: "user_account", type: "hidden" });
+    ua.value = "ACC42";
+    const mc = el(doc, "input", { id: "mcuid", type: "hidden" });
+    mc.value = "MC123";
+    doc.body.appendChild(ua);
+    doc.body.appendChild(mc);
+
+    const headerRow = el(doc, "tr", { class: "heading" }, [
+      el(doc, "th", { text: "Company Sector" }),
+      el(doc, "th", { text: "Latest Price" }),
+      el(doc, "th", { text: "Change" }),
+      el(doc, "th", { text: "Quantity" }),
+      el(doc, "th", { text: "Latest Value" }),
+      el(doc, "th", { text: "Inv. Price" }),
+      el(doc, "th", { text: "Day's Gain % Change" }),
+      el(doc, "th", { text: "Overall Gain % Change" }),
+      el(doc, "th", { text: "Investment Value (Rs. Cr)" }),
+      el(doc, "th", { text: "Analysis" }),
+    ]);
+
+    const stockRow = el(doc, "tr", { class: "cont update_tech_label" }, [
+      el(doc, "td", {}, [
+        el(doc, "div", {
+          class: "stkName",
+          id: "opn_1_AIL01",
+          onclick: "dispPortDetail(this,'AIL01',1)",
+        }, [
+          el(doc, "a", { href: "javascript:void(0)", text: "Afcons Infra (1)" }),
+        ]),
+      ]),
+      el(doc, "td", { text: "450.25 NSE" }),
+      el(doc, "td", { text: "-2.10" }),
+      el(doc, "td", { text: "10" }),
+      el(doc, "td", { text: "20,000" }),
+      el(doc, "td", { text: "1,000" }),
+      el(doc, "td", { text: "-21 (-0.4%)" }),
+      el(doc, "td", { text: "10,000 (100%)" }),
+      el(doc, "td", { text: "10,000" }),
+      el(doc, "td", { text: "Analysis" }),
+    ]);
+
+    const comDtlsRow = el(
+      doc,
+      "tr",
+      { id: "comDtls" },
+      includeExpanded
+        ? [el(doc, "td", { colSpan: 10, class: "main", id: "det_1_AIL01" }, [buildNestedDtl(doc)])]
+        : [el(doc, "td", { colSpan: 10 })]
+    );
+
+    const table = el(doc, "table", { class: "portTble" }, [
+      el(doc, "tbody", {}, [headerRow, stockRow, comDtlsRow]),
+    ]);
+    doc.body.appendChild(table);
+    return { doc, table, headerRow, stockRow, comDtlsRow };
+  }
+
+  it("extracts innermost table.dtl from 3-level nested comDtls and skips Total row without double-counting", () => {
+    const { doc, headerRow, stockRow, comDtlsRow } = buildRealClassicDoc({ includeExpanded: true });
+    const directRows = ext.getDirectRows(doc.querySelector("table.portTble"));
+    const found = ext.findClassicSubTable(directRows, 1, headerRow);
+    assert.ok(found);
+    assert.equal(found.subTable.classList.contains("dtl"), true);
+
+    const today = new Date(Date.UTC(2024, 0, 1));
+    const flows = ext.extractSubTableCashFlows(found.subTable, today);
+    // Must be exactly 2 cash flows (-10,000 and +20,000), NOT 3 from the Total row!
+    assert.equal(flows.length, 2);
+    assert.equal(flows[0].amount, -10000);
+    assert.equal(flows[1].amount, 20000);
+
+    const res = ext.injectXIRR({ doc, today });
+    assert.equal(res.mode, "classic");
+    assert.equal(res.loadedStocks, 1);
+    assert.equal(stockRow.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+    assert.equal(comDtlsRow.cells[0].colSpan, 11);
+  });
+
+  it("extracts Classic scid/typeid, keeps cache key stable across price ticks, and fetches disp_stock_div.php", async () => {
+    const { doc, stockRow } = buildRealClassicDoc({ includeExpanded: false });
+
+    const meta = ext.extractClassicStockMeta(stockRow);
+    assert.deepEqual(meta, { typeid: 1, scid: "AIL01" });
+    assert.deepEqual(ext.getClassicContext(doc), { userAccount: "ACC42", mcuid: "MC123" });
+
+    const key1 = ext.getStockKey(stockRow, "classic", "ACC42");
+    assert.equal(key1, "classic:ACC42:AIL01");
+    stockRow.cells[1].textContent = "499.99 NSE";
+    const key2 = ext.getStockKey(stockRow, "classic", "ACC42");
+    assert.equal(key2, key1);
+
+    const parsedDoc = new MockDocument();
+    parsedDoc.body.appendChild(buildNestedDtl(parsedDoc));
+
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, text: async () => "<table class='dtl'>...</table>" };
+    };
+
+    const today = new Date(Date.UTC(2024, 0, 1));
+    await ext.loadAllClassicXIRR(doc, {
+      today,
+      fetchImpl: mockFetch,
+      parseHtml: () => parsedDoc,
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(
+      calls[0].url,
+      "https://www.moneycontrol.com/portfolio_plus/disp_stock_div.php?scid=AIL01&mcuid=MC123&user_account=ACC42"
+    );
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(calls[0].init.credentials, "include");
+    assert.equal(stockRow.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+    const badge = doc.getElementById("mc-overall-xirr-badge");
+    assert.equal(badge.querySelector(".mc-xirr-badge-value").textContent, "Portfolio XIRR: +100.00%");
+    assert.equal(badge.querySelector(".mc-xirr-expand-btn").textContent, "Refresh XIRR");
+  });
+});

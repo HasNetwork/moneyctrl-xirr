@@ -7,3 +7,4 @@
 - [2-2: Expanded Tests & V4 `isStockRow` Fix](HISTORY/2-2.md) — Fixed `isStockRow` `TH` check for embedded `popstk_tble` and verified 17/17 tests passing.
 - [2-3: V4 Header Alignment & Hidden Column Fix](HISTORY/2-3.md) — Kept `status`/`FilterType` hidden (`!important`) and forced `XIRR` header `display: table-cell !important`.
 - [3-1: Classic Nested `table.dtl` Fix & Direct `disp_stock_div.php` Fetching](HISTORY/3-1.md) — Fixed Classic 3-level nested `table.dtl` lookup, Total-row double-count guard, `scid` stable keys, and `disp_stock_div.php` fetching.
+- [3-2: Classic Nested-Table & API Tests + Verification](HISTORY/3-2.md) — Added Classic `portTble` / `table.dtl` / `disp_stock_div.php` tests, fixed `hasClassicApi` on cached rows, and verified 19/19 tests passing.
