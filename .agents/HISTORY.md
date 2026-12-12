@@ -4,3 +4,4 @@
 - [1-2: Automated Tests & Verification](HISTORY/1-2.md) — Added `tests/content.test.js` (11/11 passing) and verified syntax with `node --check`.
 - [1-3: Broaden Manifest URL Match Patterns](HISTORY/1-3.md) — Expanded `manifest.json` `matches` to cover `/bestportfolio`, `/portfolio-management`, and `portfolio.moneycontrol.com`.
 - [2-1: V4 Portfolio Management API & Classic Accordion Cache](HISTORY/2-1.md) — Added V4 `stktable` + AJAX `transaction_history` support and Classic accordion XIRR cache.
+- [2-2: Expanded Tests & V4 `isStockRow` Fix](HISTORY/2-2.md) — Fixed `isStockRow` `TH` check for embedded `popstk_tble` and verified 17/17 tests passing.

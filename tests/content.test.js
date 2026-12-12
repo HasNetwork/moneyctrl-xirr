@@ -1,6 +1,6 @@
 "use strict";
 
-const { describe, it } = require("node:test");
+const { describe, it, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -32,25 +32,62 @@ function splitTopLevelSelectors(selector) {
 }
 
 function matchesAttrSelector(el, raw) {
-  // Supports [attr*="val" i] or [attr*="val"]
-  const m = raw.match(/^\[([a-zA-Z0-9_-]+)\*="([^"]+)"(?:\s+i)?\]$/);
-  if (!m) return false;
-  const attrVal = (el.getAttribute(m[1]) || "").toLowerCase();
-  return attrVal.includes(m[2].toLowerCase());
+  // Supports [attr*="val" i], [attr*="val"], [attr="val"], or [attr]
+  const containsMatch = raw.match(/^\[([a-zA-Z0-9_-]+)\*="([^"]+)"(?:\s+i)?\]$/);
+  if (containsMatch) {
+    const attrVal = (el.getAttribute(containsMatch[1]) || "").toLowerCase();
+    return attrVal.includes(containsMatch[2].toLowerCase());
+  }
+  const exactMatch = raw.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"(?:\s+i)?\]$/);
+  if (exactMatch) {
+    const attrVal = el.getAttribute(exactMatch[1]);
+    if (attrVal === null) return false;
+    return raw.endsWith(" i]")
+      ? attrVal.toLowerCase() === exactMatch[2].toLowerCase()
+      : attrVal === exactMatch[2];
+  }
+  const exists = raw.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+  if (exists) {
+    return el.getAttribute(exists[1]) !== null;
+  }
+  return false;
 }
 
-function matchesSimpleSelector(el, sel) {
+function matchesCompoundSelector(el, sel) {
   if (!el || el.nodeType !== 1) return false;
-  if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
-  if (sel.startsWith("#")) return el.id === sel.slice(1);
-  if (sel.startsWith("[")) return matchesAttrSelector(el, sel);
-  return el.tagName.toLowerCase() === sel.toLowerCase();
+  // Tokenize tag, .class, #id, and [...] parts
+  const tokens = sel.match(/(?:\[[^\]]+\]|[.#][^.#\[]+|[^.#\[]+)/g);
+  if (!tokens || tokens.length === 0) return false;
+  for (const tok of tokens) {
+    if (tok.startsWith(".")) {
+      if (!el.classList.contains(tok.slice(1))) return false;
+    } else if (tok.startsWith("#")) {
+      if (el.id !== tok.slice(1)) return false;
+    } else if (tok.startsWith("[")) {
+      if (!matchesAttrSelector(el, tok)) return false;
+    } else {
+      if (el.tagName.toLowerCase() !== tok.toLowerCase()) return false;
+    }
+  }
+  return true;
 }
 
 function matchesSelector(el, selector) {
   return splitTopLevelSelectors(selector).some((part) =>
-    matchesSimpleSelector(el, part)
+    matchesCompoundSelector(el, part)
   );
+}
+
+class MockTextNode {
+  constructor(value, ownerDocument) {
+    this.nodeType = 3;
+    this.nodeValue = String(value);
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+  }
+  get textContent() {
+    return this.nodeValue;
+  }
 }
 
 class MockElement {
@@ -68,7 +105,12 @@ class MockElement {
     this.colSpan = 1;
     this.disabled = false;
     this.onclick = null;
+    this.value = "";
     this.classList = new MockClassList(this);
+  }
+
+  get childNodes() {
+    return this.children;
   }
 
   get id() {
@@ -108,7 +150,7 @@ class MockElement {
 
   get cells() {
     if (this.tagName !== "TR") return [];
-    return this.children.filter((c) => c.tagName === "TD" || c.tagName === "TH");
+    return this.children.filter((c) => c.nodeType === 1 && (c.tagName === "TD" || c.tagName === "TH"));
   }
 
   setAttribute(name, value) {
@@ -157,7 +199,8 @@ class MockElement {
   querySelectorAll(selector) {
     const out = [];
     const visit = (node) => {
-      for (const child of node.children) {
+      for (const child of node.children || []) {
+        if (child.nodeType !== 1) continue;
         if (matchesSelector(child, selector)) out.push(child);
         visit(child);
       }
@@ -174,9 +217,13 @@ class MockElement {
 class MockDocument {
   constructor() {
     this.body = new MockElement("body", this);
+    this.location = { origin: "https://www.moneycontrol.com" };
   }
   createElement(tag) {
     return new MockElement(tag, this);
+  }
+  createTextNode(text) {
+    return new MockTextNode(text, this);
   }
   querySelectorAll(selector) {
     return this.body.querySelectorAll(selector);
@@ -186,7 +233,8 @@ class MockDocument {
   }
   getElementById(id) {
     const visit = (node) => {
-      for (const child of node.children) {
+      for (const child of node.children || []) {
+        if (child.nodeType !== 1) continue;
         if (child.id === id) return child;
         const found = visit(child);
         if (found) return found;
@@ -363,6 +411,10 @@ function npv(cashFlows, rate) {
 
 // --- Test Suites ---
 
+beforeEach(() => {
+  ext.clearCache();
+});
+
 describe("Manifest V3 validation", () => {
   it("contains valid Manifest V3 config, clean match patterns, and existing JS files", () => {
     const manifestPath = path.join(EXT_DIR, "manifest.json");
@@ -521,7 +573,7 @@ describe("DOM injection, table parsing, and idempotency", () => {
     const badge = doc.getElementById("mc-overall-xirr-badge");
     assert.ok(badge);
     assert.equal(badge.querySelector(".mc-xirr-badge-value").textContent, "Portfolio XIRR: +100.00%");
-    assert.equal(badge.querySelector(".mc-xirr-badge-sub").textContent, "1/2 stocks expanded");
+    assert.equal(badge.querySelector(".mc-xirr-badge-sub").textContent, "1/2 stocks calculated");
   });
 
   it("resolves reordered sub-table columns dynamically", () => {
@@ -584,5 +636,324 @@ describe("Auto-expand safety (findExpandControl)", () => {
       ]),
     ]);
     assert.equal(ext.findExpandControl(unsafeRow), null);
+  });
+});
+
+describe("Stacked cell and multi-format date parsing", () => {
+  it("extracts primary rupee value from V4 stacked cells with .tdsplit and % weight", () => {
+    const doc = new MockDocument();
+
+    // Matches Moneycontrol's exact cell markup: #,##,###.##<span class="tdsplit"></span><div>###.#%</div>
+    const stackedCell = el(doc, "td", {}, [
+      doc.createTextNode("1,23,456.78"),
+      el(doc, "span", { class: "tdsplit" }),
+      el(doc, "div", { text: "45.2%" }),
+    ]);
+    assert.equal(ext.getPrimaryCellNumber(stackedCell), 123456.78);
+
+    const divStackedCell = el(doc, "td", {}, [
+      el(doc, "div", { text: "45,000" }),
+      el(doc, "div", { text: "25%" }),
+    ]);
+    assert.equal(ext.getPrimaryCellNumber(divStackedCell), 45000);
+
+    const plainCell = el(doc, "td", { text: "1,43,360" });
+    assert.equal(ext.getPrimaryCellNumber(plainCell), 143360);
+
+    const newlineCell = el(doc, "td", { text: "2,10,000\n18.4%" });
+    assert.equal(ext.getPrimaryCellNumber(newlineCell), 210000);
+  });
+
+  it("parses DD/MM/YYYY, DD-MM-YYYY, DD-MMM-YYYY, DD MMM YYYY, and YYYY-MM-DD dates", () => {
+    assert.equal(ext.parseDate("04/11/2024").toISOString(), "2024-11-04T00:00:00.000Z");
+    assert.equal(ext.parseDate("04-11-2024").toISOString(), "2024-11-04T00:00:00.000Z");
+    assert.equal(ext.parseDate("15-Jan-2024").toISOString(), "2024-01-15T00:00:00.000Z");
+    assert.equal(ext.parseDate("4 Nov 2024").toISOString(), "2024-11-04T00:00:00.000Z");
+    assert.equal(ext.parseDate("2024-11-04").toISOString(), "2024-11-04T00:00:00.000Z");
+    assert.equal(ext.parseDate("31-Feb-2024"), null);
+  });
+});
+
+describe("V4 (/portfolio-management) table, transaction parsing, and API fetching", () => {
+  function buildV4Doc() {
+    const doc = new MockDocument();
+    const acct = el(doc, "select", { name: "my_accounts" });
+    acct.value = "ACC999";
+    doc.body.appendChild(acct);
+
+    const headerRow = el(doc, "tr", { class: "footable-header" }, [
+      el(doc, "th", { text: "Stock Name" }),
+      el(doc, "th", { text: "Latest Price" }),
+      el(doc, "th", { text: "Day's Gain" }),
+      el(doc, "th", { text: "Quantity" }),
+      el(doc, "th", { text: "Investment Cost" }),
+      el(doc, "th", { text: "Latest Value" }),
+      el(doc, "th", { text: "Unrealized Gain" }),
+      el(doc, "th", { text: "Realized Profit/Loss" }),
+      el(doc, "th", { text: "status" }),
+      el(doc, "th", { text: "FilterType" }),
+    ]);
+
+    const alertsPopupTable = el(doc, "table", { class: "popstk_tble" }, [
+      el(doc, "tr", {}, [el(doc, "th", { text: "Account" }), el(doc, "th", { text: "Ex - Date" })]),
+    ]);
+
+    const stockRow = el(doc, "tr", { class: "actTr expndtd" }, [
+      el(doc, "td", {}, [
+        el(doc, "a", { href: "javascript:void(0);", class: "expandStck", text: "HDFC Bank (5)" }),
+        alertsPopupTable,
+      ]),
+      el(doc, "td", { text: "1,650.00" }),
+      el(doc, "td", { text: "1,200" }),
+      el(doc, "td", { text: "100" }),
+      el(doc, "td", {}, [
+        doc.createTextNode("1,00,000"),
+        el(doc, "span", { class: "tdsplit" }),
+        el(doc, "div", { text: "100%" }),
+      ]),
+      el(doc, "td", {}, [
+        doc.createTextNode("2,00,000.00"),
+        el(doc, "span", { class: "tdsplit" }),
+        el(doc, "div", { text: "100.0%" }),
+      ]),
+      el(doc, "td", { text: "1,00,000" }),
+      el(doc, "td", { text: "0" }),
+      el(doc, "td", { text: "Gainers" }),
+      el(doc, "td", {}, [
+        el(doc, "a", {
+          href: "https://www.moneycontrol.com/portfolio-management/portfolio-investment-reports/transaction-history&asset=stock&asset_id=HDF01",
+          text: "Transaction History",
+        }),
+      ]),
+    ]);
+
+    const expandRow = el(doc, "tr", { class: "stkexpand avoid-this" }, [
+      el(doc, "td", { colSpan: 10 }, [el(doc, "div", { text: "Overview" })]),
+    ]);
+
+    const table = el(doc, "table", { class: "stktable table-striped footable" }, [
+      el(doc, "thead", {}, [headerRow]),
+      el(doc, "tbody", {}, [stockRow, expandRow]),
+    ]);
+    doc.body.appendChild(table);
+    return { doc, table, headerRow, stockRow, expandRow };
+  }
+
+  function buildV4TxTable(doc) {
+    return el(doc, "table", { id: "tarnshst_tbl", class: "footable_html" }, [
+      el(doc, "tr", {}, [
+        el(doc, "th", { text: "Date" }),
+        el(doc, "th", { text: "Type" }),
+        el(doc, "th", { text: "Quantity Unit Price" }),
+        el(doc, "th", { text: "Amount Charges" }),
+        el(doc, "th", { text: "Net Amount" }),
+      ]),
+      el(doc, "tr", {}, [
+        el(doc, "td", { text: "01-01-2023" }),
+        el(doc, "td", { text: "BuyMy Account" }),
+        el(doc, "td", { text: "100" }),
+        el(doc, "td", { text: "1,00,000" }),
+        el(doc, "td", { text: "1,00,000" }),
+      ]),
+      el(doc, "tr", {}, [
+        el(doc, "td", { text: "01-07-2023" }),
+        el(doc, "td", { text: "DividendMy Account" }),
+        el(doc, "td", { text: "100" }),
+        el(doc, "td", { text: "5,000" }),
+        el(doc, "td", { text: "5,000" }),
+      ]),
+      el(doc, "tr", {}, [
+        el(doc, "td", { text: "01-08-2023" }),
+        el(doc, "td", { text: "BonusMy Account" }),
+        el(doc, "td", { text: "50" }),
+        el(doc, "td", { text: "1,000" }),
+        el(doc, "td", { text: "1,000" }),
+      ]),
+      el(doc, "tr", {}, [
+        el(doc, "td", { text: "01-09-2023" }),
+        el(doc, "td", { text: "SplitMy Account" }),
+        el(doc, "td", { text: "150" }),
+        el(doc, "td", { text: "1,000" }),
+        el(doc, "td", { text: "1,000" }),
+      ]),
+      el(doc, "tr", {}, [
+        el(doc, "td", { text: "01-10-2023" }),
+        el(doc, "td", { text: "SellMy Account" }),
+        el(doc, "td", { text: "10" }),
+        el(doc, "td", { text: "15,000" }),
+        el(doc, "td", { text: "15,000" }),
+      ]),
+    ]);
+  }
+
+  it("detects V4 table.stktable, keeps rows with embedded popstk_tble, extracts asset_id, and injects XIRR column", () => {
+    const { doc, headerRow, stockRow, expandRow } = buildV4Doc();
+    const detected = ext.detectPortfolioTable(doc);
+    assert.ok(detected);
+    assert.equal(detected.mode, "v4");
+    assert.equal(ext.isStockRow(stockRow, headerRow, "v4"), true);
+    assert.equal(ext.isStockRow(expandRow, headerRow, "v4"), false);
+    assert.equal(ext.extractAssetId(stockRow), "HDF01");
+    assert.equal(ext.getAccountId(doc), "ACC999");
+
+    const res = ext.injectXIRR({ doc, today: new Date(Date.UTC(2024, 0, 1)) });
+    assert.equal(res.mode, "v4");
+    assert.equal(res.totalStocks, 1);
+    const cell = stockRow.querySelector(".mc-xirr-cell");
+    assert.ok(cell);
+    assert.equal(cell.style.display, "table-cell");
+    assert.equal(expandRow.cells[0].colSpan, 11);
+  });
+
+  it("parses V4 transaction table skipping Bonus/Split and classifying Buy/Dividend/Sell", () => {
+    const doc = new MockDocument();
+    const txTable = buildV4TxTable(doc);
+    const today = new Date(Date.UTC(2024, 0, 1));
+    const flows = ext.parseV4TransactionTable(txTable, 190000, today);
+
+    // Expect: Buy (-100000), Dividend (+5000), Sell (+15000), Latest Value (+190000) -> 4 flows (Bonus & Split skipped)
+    assert.equal(flows.length, 4);
+    assert.equal(flows[0].amount, -100000);
+    assert.equal(flows[1].amount, 5000);
+    assert.equal(flows[2].amount, 15000);
+    assert.equal(flows[3].amount, 190000);
+
+    const rate = ext.calculateXIRR(flows);
+    assert.ok(rate !== null && Math.abs(npv(flows, rate)) < 1e-5);
+  });
+
+  it("fetches V4 full history with record_limit=10000 and handles both HTML and JSON-wrapped responses", async () => {
+    const doc = new MockDocument();
+    const txTable = buildV4TxTable(doc);
+    const fakeParsedDoc = new MockDocument();
+    fakeParsedDoc.body.appendChild(txTable);
+
+    const calls = [];
+    const mockFetchHtml = async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => "<table id='tarnshst_tbl'>...</table>",
+      };
+    };
+
+    const today = new Date(Date.UTC(2024, 0, 1));
+    const res1 = await ext.fetchV4StockCashFlows({
+      doc,
+      assetId: "HDF01",
+      accountId: "ACC999",
+      latestValue: 190000,
+      today,
+      fetchImpl: mockFetchHtml,
+      parseHtml: () => fakeParsedDoc,
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://www.moneycontrol.com/portfolio-management/report/transaction_history?classic=true");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "include");
+    const bodyParams = new URLSearchParams(calls[0].init.body);
+    assert.equal(bodyParams.get("asset_id"), "HDF01");
+    assert.equal(bodyParams.get("asset_type"), "stock");
+    assert.equal(bodyParams.get("account_id"), "ACC999");
+    assert.equal(bodyParams.get("request_type"), "ajax");
+    assert.equal(bodyParams.get("record_limit"), "10000");
+    assert.equal(res1.cashFlows.length, 4);
+
+    // JSON-wrapped response
+    const mockFetchJson = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ html: "<table id='tarnshst_tbl'>...</table>" }),
+    });
+    const res2 = await ext.fetchV4StockCashFlows({
+      doc,
+      assetId: "HDF01",
+      accountId: "ACC999",
+      latestValue: 190000,
+      today,
+      fetchImpl: mockFetchJson,
+      parseHtml: () => fakeParsedDoc,
+    });
+    assert.equal(res2.cashFlows.length, 4);
+  });
+});
+
+describe("Classic accordion retraction cache and header normalization", () => {
+  it("preserves computed XIRR when Classic accordion retracts a previously expanded stock and parses newline headers", () => {
+    const doc = new MockDocument();
+    const headerRow = el(doc, "tr", {}, [
+      el(doc, "th", { text: "" }),
+      el(doc, "th", { text: "Company" }),
+      el(doc, "th", { text: "Live Price" }),
+      el(doc, "th", { text: "Change" }),
+      el(doc, "th", { text: "Qty" }),
+      el(doc, "th", { text: "Inv. Price" }),
+      el(doc, "th", { text: "Day's Gain" }),
+      el(doc, "th", { text: "Overall Gain" }),
+      el(doc, "th", { text: "Latest Value" }),
+    ]);
+
+    const stock1Row = el(doc, "tr", {}, [
+      el(doc, "td", {}, [el(doc, "a", { href: "javascript:void(0)", text: "+" })]),
+      el(doc, "td", {}, [el(doc, "a", { href: "https://www.moneycontrol.com/india/stockpricequote/tcs", text: "TCS" })]),
+      el(doc, "td", { text: "4,000" }),
+      el(doc, "td", { text: "+1%" }),
+      el(doc, "td", { text: "10" }),
+      el(doc, "td", { text: "2,000" }),
+      el(doc, "td", { text: "100" }),
+      el(doc, "td", { text: "20,000" }),
+      el(doc, "td", { text: "40,000" }),
+    ]);
+    const sub1 = makeSubTable(
+      doc,
+      ["Transact", "Qty", "Inv. Price", "Inv.\nDate", "Inv. Amount", "Live Price", "Gain", "Latest Value"],
+      [["Buy", "5", "2,000", "01/01/2023", "10,000", "4,000", "10,000", "20,000"]]
+    );
+    const detail1Row = el(doc, "tr", {}, [el(doc, "td", { colSpan: 9 }, [sub1])]);
+
+    const stock2Row = el(doc, "tr", {}, [
+      el(doc, "td", {}, [el(doc, "a", { href: "javascript:void(0)", text: "+" })]),
+      el(doc, "td", {}, [el(doc, "a", { href: "https://www.moneycontrol.com/india/stockpricequote/infy", text: "INFY" })]),
+      el(doc, "td", { text: "1,500" }),
+      el(doc, "td", { text: "-1%" }),
+      el(doc, "td", { text: "10" }),
+      el(doc, "td", { text: "1,400" }),
+      el(doc, "td", { text: "-50" }),
+      el(doc, "td", { text: "1,000" }),
+      el(doc, "td", { text: "15,000" }),
+    ]);
+
+    const tbody = el(doc, "tbody", {}, [stock1Row, detail1Row, stock2Row]);
+    const table = el(doc, "table", {}, [
+      el(doc, "thead", {}, [headerRow]),
+      tbody,
+    ]);
+    doc.body.appendChild(table);
+
+    const today = new Date(Date.UTC(2024, 0, 1));
+    const r1 = ext.injectXIRR({ doc, today });
+    assert.equal(r1.loadedStocks, 1);
+    assert.equal(stock1Row.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+
+    // Simulate Moneycontrol accordion retracting Stock 1 while expanding Stock 2 (+100% as well)
+    const sub2 = makeSubTable(
+      doc,
+      ["Transact", "Qty", "Inv. Price", "Inv. Date", "Inv. Amount", "Live Price", "Gain", "Latest Value"],
+      [["Buy", "10", "1,000", "01/01/2023", "10,000", "2,000", "10,000", "20,000"]]
+    );
+    const detail2Row = el(doc, "tr", {}, [el(doc, "td", { colSpan: 9 }, [sub2])]);
+    tbody.children = [];
+    tbody.appendChild(stock1Row);
+    tbody.appendChild(stock2Row);
+    tbody.appendChild(detail2Row);
+
+    const r2 = ext.injectXIRR({ doc, today });
+    assert.equal(r2.totalStocks, 2);
+    assert.equal(r2.loadedStocks, 2);
+    assert.equal(stock1Row.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+    assert.equal(stock2Row.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+    assert.equal(r2.formattedXIRR, "+100.00%");
   });
 });

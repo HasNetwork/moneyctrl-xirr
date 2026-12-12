@@ -389,7 +389,11 @@
   function isStockRow(row, headerRow, mode = "classic") {
     if (!row || row === headerRow) return false;
     if (row.closest("thead") || row.closest("tfoot")) return false;
-    if (row.querySelector("th")) return false;
+
+    const cells = Array.from(row.cells || []);
+    if (cells.some((c) => (c.tagName || "").toUpperCase() === "TH")) {
+      return false;
+    }
 
     if (
       row.classList &&
@@ -415,7 +419,6 @@
       }
     }
 
-    const cells = Array.from(row.cells || []);
     const nonXirrCells = cells.filter(
       (c) => !(c.classList && c.classList.contains("mc-xirr-cell"))
     );
