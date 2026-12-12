@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Moneycontrol Portfolio XIRR",
+  "version": "1.0.0",
+  "description": "Adds per-stock and overall portfolio XIRR to Moneycontrol's Stocks table, with one-click auto-expand.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.moneycontrol.com/bestportfolio/*",
+        "https://moneycontrol.com/bestportfolio/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
