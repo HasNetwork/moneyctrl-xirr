@@ -374,8 +374,23 @@ describe("Manifest V3 validation", () => {
     for (const cs of manifest.content_scripts) {
       assert.ok(Array.isArray(cs.matches) && cs.matches.length >= 1);
       for (const pattern of cs.matches) {
-        assert.match(pattern, /^https:\/\/[^[\]()\s]+\/bestportfolio\/\*$/);
+        assert.match(pattern, /^https:\/\/[^[\]()\s]+moneycontrol\.com\/[^[\]()\s]*$/);
       }
+      const matchRegexes = cs.matches.map((p) => {
+        const escaped = p
+          .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/\\\*/g, ".*")
+          .replace(/\*/g, ".*");
+        return new RegExp(`^${escaped}$`);
+      });
+      assert.ok(
+        matchRegexes.some((re) => re.test("https://www.moneycontrol.com/bestportfolio/")),
+        "Matches must cover /bestportfolio/"
+      );
+      assert.ok(
+        matchRegexes.some((re) => re.test("https://www.moneycontrol.com/portfolio-management/")),
+        "Matches must cover /portfolio-management/"
+      );
       for (const jsFile of cs.js) {
         assert.ok(fs.existsSync(path.join(EXT_DIR, jsFile)), `Missing ${jsFile}`);
       }

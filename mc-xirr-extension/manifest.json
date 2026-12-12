@@ -6,8 +6,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.moneycontrol.com/bestportfolio/*",
-        "https://moneycontrol.com/bestportfolio/*"
+        "https://*.moneycontrol.com/*portfolio*",
+        "https://portfolio.moneycontrol.com/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"
