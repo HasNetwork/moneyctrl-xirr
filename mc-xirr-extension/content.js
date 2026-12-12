@@ -126,7 +126,7 @@
       for (let i = 0; i < 100; i++) {
         const f = npv(rate);
         if (!Number.isFinite(f)) break;
-        if (Math.abs(f) < 1e-6 * scale) {
+        if (Math.abs(f) < 1e-10 * scale) {
           return isValidSolution(rate) ? rate : null;
         }
 
@@ -138,7 +138,7 @@
           break;
         }
 
-        if (Math.abs(nextRate - rate) < 1e-7 && Math.abs(npv(nextRate)) < 1e-4 * scale) {
+        if (Math.abs(nextRate - rate) < 1e-9 && Math.abs(npv(nextRate)) < 1e-8 * scale) {
           return isValidSolution(nextRate) ? nextRate : null;
         }
         rate = nextRate;
@@ -154,8 +154,8 @@
       let fHi = npv(hi);
 
       if (!Number.isFinite(fLo) || !Number.isFinite(fHi)) continue;
-      if (Math.abs(fLo) < 1e-6 * scale) return isValidSolution(lo) ? lo : null;
-      if (Math.abs(fHi) < 1e-6 * scale) return isValidSolution(hi) ? hi : null;
+      if (Math.abs(fLo) < 1e-10 * scale) return isValidSolution(lo) ? lo : null;
+      if (Math.abs(fHi) < 1e-10 * scale) return isValidSolution(hi) ? hi : null;
       if (fLo * fHi > 0) continue;
 
       for (let iter = 0; iter < 120; iter++) {
@@ -163,7 +163,7 @@
         const fMid = npv(mid);
         if (!Number.isFinite(fMid)) break;
 
-        if (Math.abs(fMid) < 1e-6 * scale || hi - lo < 1e-7) {
+        if (Math.abs(fMid) < 1e-10 * scale || hi - lo < 1e-9) {
           return isValidSolution(mid) ? mid : null;
         }
 
@@ -319,17 +319,8 @@
 
   // --- 4. Auto-Expand Control Detection ---
 
-  const UNSAFE_WORDS = [
-    "delete",
-    "remove",
-    "edit",
-    "sell",
-    "buy",
-    "transact",
-    "collapse",
-    "minus",
-    "hide",
-  ];
+  const UNSAFE_WORDS_RE =
+    /\b(delete|remove|edit|sell|buy|transact|collapse|minus|hide)\b/i;
 
   function isSafeExpandElement(el) {
     if (!el) return false;
@@ -355,13 +346,9 @@
       el.getAttribute("alt") || "",
       el.getAttribute("aria-label") || "",
       getText(el),
-    ]
-      .join(" ")
-      .toLowerCase();
+    ].join(" ");
 
-    for (const word of UNSAFE_WORDS) {
-      if (meta.includes(word)) return false;
-    }
+    if (UNSAFE_WORDS_RE.test(meta)) return false;
 
     return true;
   }
