@@ -468,12 +468,61 @@
     return sel && sel.value !== undefined ? String(sel.value).trim() : "";
   }
 
+  function extractClassicStockMeta(row) {
+    if (!row) return null;
+
+    const candidates = Array.from(row.querySelectorAll("[id], .stkName"));
+    for (const el of candidates) {
+      const id = el.id || el.getAttribute("id") || "";
+      const idMatch = id.match(/^opn_(\d+)_(.+)$/);
+      if (idMatch) {
+        return { typeid: Number(idMatch[1]), scid: idMatch[2].trim() };
+      }
+    }
+
+    const onclickEls = Array.from(row.querySelectorAll('[onclick*="dispPortDetail"]'));
+    for (const el of onclickEls) {
+      const oc = el.getAttribute("onclick") || "";
+      const fnMatch = oc.match(
+        /dispPortDetail\s*\(\s*this\s*,\s*['"]([^'"]+)['"]\s*,\s*(\d+)\s*\)/
+      );
+      if (fnMatch) {
+        return { scid: fnMatch[1].trim(), typeid: Number(fnMatch[2]) };
+      }
+    }
+
+    return null;
+  }
+
+  function getClassicContext(doc) {
+    if (!doc) return { userAccount: "", mcuid: "" };
+    const uaEl = doc.getElementById("user_account");
+    const mcEl = doc.getElementById("mcuid");
+    const userAccount =
+      uaEl && uaEl.value !== undefined
+        ? String(uaEl.value)
+        : (uaEl && uaEl.getAttribute("value")) || "";
+    const mcuid =
+      mcEl && mcEl.value !== undefined
+        ? String(mcEl.value)
+        : (mcEl && mcEl.getAttribute("value")) || "";
+    return {
+      userAccount: userAccount.trim(),
+      mcuid: mcuid.trim(),
+    };
+  }
+
   function getStockKey(row, mode, accountId) {
     if (mode === "v4") {
       const assetId = extractAssetId(row);
       if (assetId) return `v4:${accountId || ""}:${assetId}`;
       const cell0 = row && row.cells && row.cells[0] ? getText(row.cells[0]) : "";
       return `v4:${accountId || ""}:${normalizeText(cell0).slice(0, 40)}`;
+    }
+
+    const classicMeta = extractClassicStockMeta(row);
+    if (classicMeta && classicMeta.scid) {
+      return `classic:${accountId || ""}:${classicMeta.scid}`;
     }
 
     const stockLink = row
@@ -712,10 +761,12 @@
       if (!cells || cells.length < minCells) continue;
 
       const invDate = parseDate(getText(cells[dateIdx]));
+      if (!invDate) continue;
+
       const invAmount = getPrimaryCellNumber(cells[amountIdx]);
       const latestVal = getPrimaryCellNumber(cells[valueIdx]);
 
-      if (invDate && !Number.isNaN(invAmount) && invAmount > 0) {
+      if (!Number.isNaN(invAmount) && invAmount > 0) {
         cashFlows.push({ amount: -invAmount, date: invDate });
       }
       if (!Number.isNaN(latestVal) && latestVal > 0) {
@@ -731,14 +782,83 @@
     for (let j = stockRowIndex + 1; j < limit; j++) {
       const candidateRow = directRows[j];
       if (isStockRow(candidateRow, headerRow, "classic")) break;
-      const subTables = Array.from(candidateRow.querySelectorAll("table"));
-      for (const st of subTables) {
-        if (CLASSIC_INV_DATE_RE.test(normalizeText(getText(st)))) {
-          return { subTable: st, containerRow: candidateRow };
-        }
+
+      const dtl = candidateRow.querySelector("table.dtl");
+      if (dtl && CLASSIC_INV_DATE_RE.test(normalizeText(getText(dtl)))) {
+        return { subTable: dtl, containerRow: candidateRow };
+      }
+
+      const matches = Array.from(candidateRow.querySelectorAll("table")).filter(
+        (st) => CLASSIC_INV_DATE_RE.test(normalizeText(getText(st)))
+      );
+      if (matches.length > 0) {
+        return {
+          subTable: pickInnermostTable(matches),
+          containerRow: candidateRow,
+        };
       }
     }
     return null;
+  }
+
+  async function fetchClassicStockCashFlows({
+    doc,
+    scid,
+    mcuid,
+    userAccount,
+    today,
+    fetchImpl,
+    parseHtml,
+  }) {
+    const doFetch =
+      fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+    if (!doFetch) {
+      throw new Error("fetch is unavailable");
+    }
+
+    const origin =
+      (doc && doc.location && doc.location.origin) ||
+      (typeof location !== "undefined" && location.origin) ||
+      "https://www.moneycontrol.com";
+
+    const url =
+      `${origin}/portfolio_plus/disp_stock_div.php` +
+      `?scid=${encodeURIComponent(scid)}` +
+      `&mcuid=${encodeURIComponent(mcuid || "")}` +
+      `&user_account=${encodeURIComponent(userAccount || "")}`;
+
+    const res = await doFetch(url, {
+      method: "GET",
+      credentials: "include",
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const html = await res.text();
+    if (!html || !html.trim()) return { cashFlows: [] };
+
+    const parsedDoc =
+      typeof parseHtml === "function"
+        ? parseHtml(html)
+        : new DOMParser().parseFromString(html, "text/html");
+
+    const dtl = parsedDoc.querySelector("table.dtl");
+    let subTable =
+      dtl && CLASSIC_INV_DATE_RE.test(normalizeText(getText(dtl))) ? dtl : null;
+    if (!subTable) {
+      const matches = Array.from(parsedDoc.querySelectorAll("table")).filter(
+        (st) => CLASSIC_INV_DATE_RE.test(normalizeText(getText(st)))
+      );
+      subTable = pickInnermostTable(matches);
+    }
+
+    if (!subTable) return { cashFlows: [] };
+    return { cashFlows: extractSubTableCashFlows(subTable, today) };
   }
 
   const UNSAFE_WORDS_RE =
@@ -810,8 +930,24 @@
 
   const stockCashFlowCache = new Map();
 
+  let autoJobState = {
+    running: false,
+    cancelled: false,
+    stoppedByUser: false,
+    progressText: "",
+    statusNote: "",
+    autoStartedSignature: "",
+  };
+  let badgeMinimized = false;
+
   function clearCache() {
     stockCashFlowCache.clear();
+    autoJobState.running = false;
+    autoJobState.cancelled = false;
+    autoJobState.stoppedByUser = false;
+    autoJobState.progressText = "";
+    autoJobState.statusNote = "";
+    autoJobState.autoStartedSignature = "";
   }
 
   function setStyleImportant(el, prop, value) {
@@ -846,15 +982,6 @@
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
-
-  let autoJobState = {
-    running: false,
-    cancelled: false,
-    progressText: "",
-    statusNote: "",
-    v4AutoStartedSignature: "",
-  };
-  let badgeMinimized = false;
 
   function ensureBadge(doc, state) {
     let badge = doc.getElementById("mc-overall-xirr-badge");
@@ -938,7 +1065,15 @@
       if (autoJobState.running) {
         btnText = `Stop (${autoJobState.progressText})`;
       } else if (state.mode === "v4") {
-        btnText = "Refresh XIRR";
+        btnText =
+          state.totalStocks > 0 && state.loadedStocks < state.totalStocks
+            ? "Calculate All"
+            : "Refresh XIRR";
+      } else if (state.hasClassicApi) {
+        btnText =
+          state.totalStocks > 0 && state.loadedStocks < state.totalStocks
+            ? "Calculate All"
+            : "Refresh XIRR";
       } else {
         btnText = "Expand All";
       }
@@ -949,6 +1084,7 @@
 
       const shouldDisable =
         state.mode === "classic" &&
+        !state.hasClassicApi &&
         !autoJobState.running &&
         state.totalStocks > 0 &&
         state.loadedStocks >= state.totalStocks;
@@ -1055,6 +1191,83 @@
     }
   }
 
+  async function loadAllClassicXIRR(doc, options = {}) {
+    if (autoJobState.running) return;
+
+    const detected = detectPortfolioTable(doc);
+    if (!detected || detected.mode !== "classic") return;
+
+    const { table, headerRow } = detected;
+    const directRows = getDirectRows(table);
+    const { userAccount, mcuid } = getClassicContext(doc);
+    const today = options.today || getTodayUTC();
+
+    const targets = [];
+    for (const row of directRows) {
+      if (!isStockRow(row, headerRow, "classic")) continue;
+      const meta = extractClassicStockMeta(row);
+      if (!meta || !meta.scid || meta.typeid !== 1) continue;
+      const stockKey = getStockKey(row, "classic", userAccount);
+      if (stockCashFlowCache.has(stockKey)) continue;
+      targets.push({ stockKey, scid: meta.scid });
+    }
+
+    if (targets.length === 0) return;
+
+    autoJobState.running = true;
+    autoJobState.cancelled = false;
+    autoJobState.statusNote = "";
+    autoJobState.progressText = `0/${targets.length}`;
+    injectXIRR({ doc, today });
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (autoJobState.cancelled) break;
+        const target = targets[i];
+        autoJobState.progressText = `${i + 1}/${targets.length}`;
+        injectXIRR({ doc, today });
+
+        try {
+          const { cashFlows } = await fetchClassicStockCashFlows({
+            doc,
+            scid: target.scid,
+            mcuid,
+            userAccount,
+            today,
+            fetchImpl: options.fetchImpl,
+            parseHtml: options.parseHtml,
+          });
+          const xirr =
+            cashFlows.length >= 2 ? calculateXIRR(cashFlows) : null;
+          stockCashFlowCache.set(target.stockKey, {
+            cashFlows,
+            xirr,
+            status: xirr !== null ? "ok" : "unavailable",
+            updatedAt: Date.now(),
+          });
+        } catch (err) {
+          stockCashFlowCache.set(target.stockKey, {
+            cashFlows: [],
+            xirr: null,
+            status: "error",
+            errorMessage: err && err.message ? err.message : "Fetch failed",
+            updatedAt: Date.now(),
+          });
+        }
+
+        injectXIRR({ doc, today });
+        if (i < targets.length - 1 && !autoJobState.cancelled) {
+          await sleep(EXPAND_DELAY_MS);
+        }
+      }
+    } finally {
+      autoJobState.running = false;
+      autoJobState.cancelled = false;
+      autoJobState.progressText = "";
+      injectXIRR({ doc, today });
+    }
+  }
+
   async function waitForClassicRowCache(doc, stockKey, today) {
     const deadline = Date.now() + CLASSIC_POLL_TIMEOUT_MS;
     while (Date.now() < deadline && !autoJobState.cancelled) {
@@ -1069,26 +1282,69 @@
   async function handleExpandAllClick(doc, options = {}) {
     if (autoJobState.running) {
       autoJobState.cancelled = true;
+      autoJobState.stoppedByUser = true;
       return;
     }
 
     const detected = detectPortfolioTable(doc);
     if (!detected) return;
 
+    autoJobState.stoppedByUser = false;
+
     if (detected.mode === "v4") {
       const accountId = getAccountId(doc);
       const prefix = `v4:${accountId}:`;
-      for (const key of Array.from(stockCashFlowCache.keys())) {
-        if (key.startsWith(prefix)) stockCashFlowCache.delete(key);
+      let hasUncached = false;
+      const directRows = getDirectRows(detected.table);
+      for (const row of directRows) {
+        if (!isStockRow(row, detected.headerRow, "v4")) continue;
+        if (
+          extractAssetId(row) &&
+          !stockCashFlowCache.has(getStockKey(row, "v4", accountId))
+        ) {
+          hasUncached = true;
+          break;
+        }
       }
-      autoJobState.v4AutoStartedSignature = "";
+      if (!hasUncached) {
+        for (const key of Array.from(stockCashFlowCache.keys())) {
+          if (key.startsWith(prefix)) stockCashFlowCache.delete(key);
+        }
+      }
+      autoJobState.autoStartedSignature = "";
       await loadAllV4XIRR(doc, options);
       return;
     }
 
     const { table, headerRow } = detected;
     const directRows = getDirectRows(table);
+    const { userAccount } = getClassicContext(doc);
     const today = options.today || getTodayUTC();
+
+    const apiRows = [];
+    let hasUncachedApi = false;
+    for (const row of directRows) {
+      if (!isStockRow(row, headerRow, "classic")) continue;
+      const meta = extractClassicStockMeta(row);
+      if (meta && meta.scid && meta.typeid === 1) {
+        apiRows.push(row);
+        if (!stockCashFlowCache.has(getStockKey(row, "classic", userAccount))) {
+          hasUncachedApi = true;
+        }
+      }
+    }
+
+    if (apiRows.length > 0) {
+      if (!hasUncachedApi) {
+        const prefix = `classic:${userAccount}:`;
+        for (const key of Array.from(stockCashFlowCache.keys())) {
+          if (key.startsWith(prefix)) stockCashFlowCache.delete(key);
+        }
+      }
+      autoJobState.autoStartedSignature = "";
+      await loadAllClassicXIRR(doc, options);
+      return;
+    }
 
     const targets = [];
     for (let i = 0; i < directRows.length; i++) {
@@ -1145,6 +1401,7 @@
   function handleBadgeActionClick(doc) {
     if (autoJobState.running) {
       autoJobState.cancelled = true;
+      autoJobState.stoppedByUser = true;
       return;
     }
     handleExpandAllClick(doc);
@@ -1166,11 +1423,16 @@
 
     const { mode, table, headerRow } = detected;
     const directRows = getDirectRows(table);
-    const accountId = mode === "v4" ? getAccountId(doc) : "";
+    const accountId =
+      mode === "v4"
+        ? getAccountId(doc)
+        : getClassicContext(doc).userAccount;
     const v4HiddenIndices =
       mode === "v4" ? findV4HiddenColumnIndices(headerRow) : [];
 
     const uncachedV4Keys = [];
+    const uncachedClassicApiKeys = [];
+    let hasClassicApi = false;
 
     if (pauseObserver) pauseObserver();
     try {
@@ -1320,12 +1582,24 @@
             );
           }
         } else {
-          setCellState(
-            xirrCell,
-            "Expand (+)",
-            "#5f6368",
-            "Click + to load transaction dates for XIRR"
-          );
+          const classicMeta = extractClassicStockMeta(row);
+          if (classicMeta && classicMeta.scid && classicMeta.typeid === 1) {
+            hasClassicApi = true;
+            uncachedClassicApiKeys.push(stockKey);
+            setCellState(
+              xirrCell,
+              autoJobState.running ? "Loading..." : "Expand (+)",
+              "#5f6368",
+              "Fetching transactions or click + to load XIRR"
+            );
+          } else {
+            setCellState(
+              xirrCell,
+              "Expand (+)",
+              "#5f6368",
+              "Click + to load transaction dates for XIRR"
+            );
+          }
         }
       }
 
@@ -1337,22 +1611,32 @@
 
       ensureBadge(doc, {
         mode,
+        hasClassicApi,
         formattedXIRR,
         totalStocks,
         loadedStocks,
         statusNote: autoJobState.statusNote,
       });
 
-      if (autoFetch && mode === "v4" && uncachedV4Keys.length > 0 && !autoJobState.running) {
-        const sig = `${accountId}|${uncachedV4Keys.join(",")}`;
-        if (autoJobState.v4AutoStartedSignature !== sig) {
-          autoJobState.v4AutoStartedSignature = sig;
-          Promise.resolve().then(() => loadAllV4XIRR(doc, { today }));
+      if (autoFetch && !autoJobState.running && !autoJobState.stoppedByUser) {
+        if (mode === "v4" && uncachedV4Keys.length > 0) {
+          const sig = `v4|${accountId}|${uncachedV4Keys.join(",")}`;
+          if (autoJobState.autoStartedSignature !== sig) {
+            autoJobState.autoStartedSignature = sig;
+            Promise.resolve().then(() => loadAllV4XIRR(doc, { today }));
+          }
+        } else if (mode === "classic" && uncachedClassicApiKeys.length > 0) {
+          const sig = `classic|${accountId}|${uncachedClassicApiKeys.join(",")}`;
+          if (autoJobState.autoStartedSignature !== sig) {
+            autoJobState.autoStartedSignature = sig;
+            Promise.resolve().then(() => loadAllClassicXIRR(doc, { today }));
+          }
         }
       }
 
       return {
         mode,
+        hasClassicApi,
         overallXIRR,
         formattedXIRR,
         totalStocks,
@@ -1407,7 +1691,8 @@
         target.tagName === "SELECT" &&
         target.getAttribute("name") === "my_accounts"
       ) {
-        autoJobState.v4AutoStartedSignature = "";
+        autoJobState.autoStartedSignature = "";
+        autoJobState.stoppedByUser = false;
         setTimeout(runInject, 400);
       }
     });
@@ -1436,6 +1721,8 @@
       isStockRow,
       extractAssetId,
       getAccountId,
+      extractClassicStockMeta,
+      getClassicContext,
       getStockKey,
       resolveMainLatestValueIndex,
       parseV4TransactionTable,
@@ -1443,6 +1730,8 @@
       resolveSubTableColumns,
       extractSubTableCashFlows,
       findClassicSubTable,
+      fetchClassicStockCashFlows,
+      loadAllClassicXIRR,
       isSafeExpandElement,
       findExpandControl,
       clearCache,

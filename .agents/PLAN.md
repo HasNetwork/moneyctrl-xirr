@@ -17,3 +17,5 @@ Build a zero-dependency Manifest V3 Chrome Extension inside `mc-xirr-extension/`
 - [1-2: Automated Unit & DOM Tests + Verification](PLAN/1-2.md)
 - [2-1: V4 Portfolio Management API & Classic Accordion Cache](PLAN/2-1.md)
 - [2-2: Expanded Tests for V4 & Classic Accordion Cache](PLAN/2-2.md)
+- [3-1: Classic Nested `table.dtl` Fix & Direct `disp_stock_div.php` Fetching](PLAN/3-1.md)
+- [3-2: Classic Nested-Table & API Tests + Verification](PLAN/3-2.md)
