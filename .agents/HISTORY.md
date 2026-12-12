@@ -9,3 +9,4 @@
 - [3-1: Classic Nested `table.dtl` Fix & Direct `disp_stock_div.php` Fetching](HISTORY/3-1.md) — Fixed Classic 3-level nested `table.dtl` lookup, Total-row double-count guard, `scid` stable keys, and `disp_stock_div.php` fetching.
 - [3-2: Classic Nested-Table & API Tests + Verification](HISTORY/3-2.md) — Added Classic `portTble` / `table.dtl` / `disp_stock_div.php` tests, fixed `hasClassicApi` on cached rows, and verified 19/19 tests passing.
 - [4-1: Parallel Worker Pool & Persistent `localStorage` Cache](HISTORY/4-1.md) — Added 6-worker parallel fetching with retry and 6-hour `localStorage` cache across 3-min refreshes.
+- [4-2: GitHub Update Checker Service Worker & Tests](HISTORY/4-2.md) — Added `background.js` GitHub release checker, updated `manifest.json` to `1.1.0`, and verified 23/23 tests passing.

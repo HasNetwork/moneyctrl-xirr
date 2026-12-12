@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const ext = require("../mc-xirr-extension/content.js");
+const bg = require("../mc-xirr-extension/background.js");
 
 const EXT_DIR = path.join(__dirname, "..", "mc-xirr-extension");
 
@@ -447,6 +448,12 @@ describe("Manifest V3 validation", () => {
         assert.ok(fs.existsSync(path.join(EXT_DIR, jsFile)), `Missing ${jsFile}`);
       }
     }
+
+    assert.ok(manifest.background && manifest.background.service_worker);
+    assert.ok(
+      fs.existsSync(path.join(EXT_DIR, manifest.background.service_worker)),
+      `Missing ${manifest.background.service_worker}`
+    );
   });
 });
 
@@ -1153,5 +1160,220 @@ describe("Classic (/bestportfolio) real portTble, nested table.dtl, and disp_sto
     const badge = doc.getElementById("mc-overall-xirr-badge");
     assert.equal(badge.querySelector(".mc-xirr-badge-value").textContent, "Portfolio XIRR: +100.00%");
     assert.equal(badge.querySelector(".mc-xirr-expand-btn").textContent, "Refresh XIRR");
+  });
+});
+
+describe("Parallel worker pool, retry, and persistent 3-minute reload cache", () => {
+  function createMockStorage() {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+  }
+
+  function buildManyClassicStocksDoc(count) {
+    const doc = new MockDocument();
+    const ua = el(doc, "input", { id: "user_account", type: "hidden" });
+    ua.value = "ACC1";
+    const mc = el(doc, "input", { id: "mcuid", type: "hidden" });
+    mc.value = "MC1";
+    doc.body.appendChild(ua);
+    doc.body.appendChild(mc);
+
+    const headerRow = el(doc, "tr", { class: "heading" }, [
+      el(doc, "th", { text: "Company Sector" }),
+      el(doc, "th", { text: "Latest Price" }),
+      el(doc, "th", { text: "Change" }),
+      el(doc, "th", { text: "Quantity" }),
+      el(doc, "th", { text: "Latest Value" }),
+      el(doc, "th", { text: "Inv. Price" }),
+      el(doc, "th", { text: "Day's Gain" }),
+      el(doc, "th", { text: "Overall Gain" }),
+      el(doc, "th", { text: "Investment Value" }),
+      el(doc, "th", { text: "Analysis" }),
+    ]);
+
+    const rows = [headerRow];
+    const stockRows = [];
+    for (let i = 1; i <= count; i++) {
+      const scid = `STK${String(i).padStart(2, "0")}`;
+      const row = el(doc, "tr", { class: "cont" }, [
+        el(doc, "td", {}, [
+          el(doc, "div", { class: "stkName", id: `opn_1_${scid}` }, [
+            el(doc, "a", { href: "javascript:void(0)", text: `Stock ${i}` }),
+          ]),
+        ]),
+        el(doc, "td", { text: "200" }),
+        el(doc, "td", { text: "0" }),
+        el(doc, "td", { text: "100" }),
+        el(doc, "td", { text: "20,000" }),
+        el(doc, "td", { text: "100" }),
+        el(doc, "td", { text: "0" }),
+        el(doc, "td", { text: "10,000" }),
+        el(doc, "td", { text: "10,000" }),
+        el(doc, "td", { text: "Analysis" }),
+      ]);
+      stockRows.push(row);
+      rows.push(row);
+      rows.push(el(doc, "tr", { id: "comDtls" }, [el(doc, "td", { colSpan: 10 })]));
+    }
+
+    doc.body.appendChild(el(doc, "table", { class: "portTble" }, [el(doc, "tbody", {}, rows)]));
+    return { doc, stockRows };
+  }
+
+  function makeClassicLotDoc(latestVal = "20,000") {
+    const parsedDoc = new MockDocument();
+    const dtl = el(parsedDoc, "table", { class: "dtl" }, [
+      el(parsedDoc, "tbody", {}, [
+        el(parsedDoc, "tr", {}, [
+          el(parsedDoc, "td", { text: "Transact" }),
+          el(parsedDoc, "td", { text: "Quantity" }),
+          el(parsedDoc, "td", { text: "Inv. Price" }),
+          el(parsedDoc, "td", { text: "Inv. Date" }),
+          el(parsedDoc, "td", { text: "Inv. Amount" }),
+          el(parsedDoc, "td", { text: "Day's Gain%" }),
+          el(parsedDoc, "td", { text: "Overall Gain" }),
+          el(parsedDoc, "td", { text: "Latest Value" }),
+          el(parsedDoc, "td", { text: "Delete" }),
+        ]),
+        el(parsedDoc, "tr", {}, [
+          el(parsedDoc, "td", { text: "Edit" }),
+          el(parsedDoc, "td", { text: "100" }),
+          el(parsedDoc, "td", { text: "100" }),
+          el(parsedDoc, "td", { text: "01/01/2023" }),
+          el(parsedDoc, "td", { text: "10,000" }),
+          el(parsedDoc, "td", { text: "0" }),
+          el(parsedDoc, "td", { text: "10,000" }),
+          el(parsedDoc, "td", { text: latestVal }),
+          el(parsedDoc, "td", { text: "" }),
+        ]),
+      ]),
+    ]);
+    parsedDoc.body.appendChild(dtl);
+    return parsedDoc;
+  }
+
+  it("parallelizes Classic fetching across multiple workers and retries transient 503 failures", async () => {
+    const { doc, stockRows } = buildManyClassicStocksDoc(12);
+    const today = new Date(Date.UTC(2024, 0, 1));
+    const storage = createMockStorage();
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let stk03Attempts = 0;
+
+    const mockFetch = async (url) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 8));
+      inFlight--;
+
+      if (url.includes("scid=STK03")) {
+        stk03Attempts++;
+        if (stk03Attempts === 1) {
+          return { ok: false, status: 503, text: async () => "Busy" };
+        }
+      }
+      return { ok: true, status: 200, text: async () => "<table class='dtl'>...</table>" };
+    };
+
+    await ext.loadAllClassicXIRR(doc, {
+      today,
+      concurrency: 6,
+      staggerMs: 0,
+      retryBackoffMs: 0,
+      storage,
+      fetchImpl: mockFetch,
+      parseHtml: () => makeClassicLotDoc("20,000"),
+    });
+
+    assert.ok(maxInFlight > 1, `Expected parallel requests, got maxInFlight=${maxInFlight}`);
+    assert.equal(stk03Attempts, 2);
+    for (const row of stockRows) {
+      assert.equal(row.querySelector(".mc-xirr-cell").textContent, "+100.00%");
+    }
+  });
+
+  it("persists txFlows across simulated 3-minute page reload and recalculates against live Latest Value", async () => {
+    const storage = createMockStorage();
+    const today = new Date(Date.UTC(2024, 0, 1));
+
+    // Initial load populates cache
+    const first = buildManyClassicStocksDoc(2);
+    await ext.loadAllClassicXIRR(first.doc, {
+      today,
+      concurrency: 2,
+      staggerMs: 0,
+      retryBackoffMs: 0,
+      storage,
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => "<table class='dtl'></table>" }),
+      parseHtml: () => makeClassicLotDoc("20,000"),
+    });
+
+    // Simulate full 3-minute page reload: wipe in-memory cache, keep storage, update live Latest Value to 30,000
+    ext.clearCache({ storage: createMockStorage() }); // wipes only memory, not our real storage
+    const loadedCount = ext.loadPersistentCache(storage);
+    assert.equal(loadedCount, 2);
+
+    const reloaded = buildManyClassicStocksDoc(2);
+    reloaded.stockRows[0].cells[4].textContent = "30,000";
+    reloaded.stockRows[1].cells[4].textContent = "30,000";
+
+    const res = ext.injectXIRR({ doc: reloaded.doc, today });
+    assert.equal(res.loadedStocks, 2);
+    assert.equal(reloaded.stockRows[0].querySelector(".mc-xirr-cell").textContent, "+200.00%");
+    assert.equal(reloaded.stockRows[1].querySelector(".mc-xirr-cell").textContent, "+200.00%");
+    assert.equal(res.formattedXIRR, "+200.00%");
+  });
+});
+
+describe("GitHub update checker (background.js)", () => {
+  it("compares semantic versions accurately", () => {
+    assert.equal(bg.compareSemver("v1.2.0", "1.1.0"), 1);
+    assert.equal(bg.compareSemver("1.1.0", "1.1.0"), 0);
+    assert.equal(bg.compareSemver("1.0.9", "1.1.0"), -1);
+    assert.equal(bg.compareSemver("1.10.0", "1.2.0"), 1);
+  });
+
+  it("detects newer GitHub Release and falls back to raw manifest.json on 404", async () => {
+    const res1 = await bg.checkForUpdate({
+      currentVersion: "1.1.0",
+      now: 1000,
+      fetchImpl: async (url) => {
+        assert.equal(url, bg.RELEASES_API_URL);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tag_name: "v1.2.0",
+            html_url: "https://github.com/HasNetwork/moneyctrl-xirr/releases/tag/v1.2.0",
+          }),
+        };
+      },
+    });
+    assert.equal(res1.updateAvailable, true);
+    assert.equal(res1.latestVersion, "1.2.0");
+
+    const res2 = await bg.checkForUpdate({
+      currentVersion: "1.1.0",
+      now: 2000,
+      fetchImpl: async (url) => {
+        if (url === bg.RELEASES_API_URL) {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        assert.equal(url, bg.RAW_MANIFEST_URL);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "1.3.0" }),
+        };
+      },
+    });
+    assert.equal(res2.updateAvailable, true);
+    assert.equal(res2.latestVersion, "1.3.0");
+    assert.equal(res2.releaseUrl, bg.REPO_RELEASES_PAGE);
   });
 });
