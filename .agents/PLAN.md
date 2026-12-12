@@ -15,3 +15,5 @@ Build a zero-dependency Manifest V3 Chrome Extension inside `mc-xirr-extension/`
 ## Subphase Index
 - [1-1: Build Chrome Extension Files](PLAN/1-1.md)
 - [1-2: Automated Unit & DOM Tests + Verification](PLAN/1-2.md)
+- [2-1: V4 Portfolio Management API & Classic Accordion Cache](PLAN/2-1.md)
+- [2-2: Expanded Tests for V4 & Classic Accordion Cache](PLAN/2-2.md)
