@@ -799,9 +799,21 @@ describe("V4 (/portfolio-management) table, transaction parsing, and API fetchin
     const res = ext.injectXIRR({ doc, today: new Date(Date.UTC(2024, 0, 1)) });
     assert.equal(res.mode, "v4");
     assert.equal(res.totalStocks, 1);
+
+    const headerCell = headerRow.querySelector(".mc-xirr-header");
+    assert.ok(headerCell);
+    assert.equal(headerCell.style.display, "table-cell");
+
     const cell = stockRow.querySelector(".mc-xirr-cell");
     assert.ok(cell);
     assert.equal(cell.style.display, "table-cell");
+
+    // status (index 8) and FilterType (index 9) remain hidden on both header and stock row
+    assert.equal(headerRow.cells[8].style.display, "none");
+    assert.equal(headerRow.cells[9].style.display, "none");
+    assert.equal(stockRow.cells[8].style.display, "none");
+    assert.equal(stockRow.cells[9].style.display, "none");
+
     assert.equal(expandRow.cells[0].colSpan, 11);
   });
 

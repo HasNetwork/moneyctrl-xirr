@@ -814,6 +814,29 @@
     stockCashFlowCache.clear();
   }
 
+  function setStyleImportant(el, prop, value) {
+    if (el && el.style) {
+      if (typeof el.style.setProperty === "function") {
+        el.style.setProperty(prop, value, "important");
+      } else {
+        el.style[prop] = value;
+      }
+    }
+  }
+
+  function findV4HiddenColumnIndices(headerRow) {
+    if (!headerRow || !headerRow.cells) return [];
+    const indices = [];
+    const cells = Array.from(headerRow.cells);
+    for (let idx = 0; idx < cells.length; idx++) {
+      const label = normalizeText(getText(cells[idx]));
+      if (label === "status" || label === "filtertype") {
+        indices.push(idx);
+      }
+    }
+    return indices;
+  }
+
   function setCellState(cell, text, color, title) {
     if (cell.textContent !== text) cell.textContent = text;
     if (cell.style.color !== color) cell.style.color = color;
@@ -1144,21 +1167,31 @@
     const { mode, table, headerRow } = detected;
     const directRows = getDirectRows(table);
     const accountId = mode === "v4" ? getAccountId(doc) : "";
+    const v4HiddenIndices =
+      mode === "v4" ? findV4HiddenColumnIndices(headerRow) : [];
 
     const uncachedV4Keys = [];
 
     if (pauseObserver) pauseObserver();
     try {
-      // Add XIRR header once
-      if (!headerRow.querySelector(".mc-xirr-header")) {
-        const th = doc.createElement("th");
-        th.className = "mc-xirr-header";
-        th.textContent = "XIRR";
-        th.style.textAlign = "right";
-        th.style.padding = "6px 8px";
-        th.style.display = "table-cell";
-        headerRow.appendChild(th);
+      // Keep V4 internal FooTable helper columns (status, FilterType) hidden
+      for (const idx of v4HiddenIndices) {
+        if (headerRow.cells && headerRow.cells[idx]) {
+          setStyleImportant(headerRow.cells[idx], "display", "none");
+        }
       }
+
+      // Add XIRR header once and force display so :last-child CSS cannot hide it
+      let xirrHeader = headerRow.querySelector(".mc-xirr-header");
+      if (!xirrHeader) {
+        xirrHeader = doc.createElement("th");
+        xirrHeader.className = "mc-xirr-header";
+        xirrHeader.textContent = "XIRR";
+        xirrHeader.style.textAlign = "right";
+        xirrHeader.style.padding = "6px 8px";
+        headerRow.appendChild(xirrHeader);
+      }
+      setStyleImportant(xirrHeader, "display", "table-cell");
 
       let totalStocks = 0;
       let loadedStocks = 0;
@@ -1169,6 +1202,12 @@
         if (!isStockRow(row, headerRow, mode)) continue;
         totalStocks++;
 
+        for (const idx of v4HiddenIndices) {
+          if (row.cells && row.cells[idx]) {
+            setStyleImportant(row.cells[idx], "display", "none");
+          }
+        }
+
         let xirrCell = row.querySelector(".mc-xirr-cell");
         if (!xirrCell) {
           xirrCell = doc.createElement("td");
@@ -1177,9 +1216,9 @@
           xirrCell.style.fontWeight = "600";
           xirrCell.style.padding = "6px 8px";
           xirrCell.style.whiteSpace = "nowrap";
-          xirrCell.style.display = "table-cell";
           row.appendChild(xirrCell);
         }
+        setStyleImportant(xirrCell, "display", "table-cell");
 
         const stockKey = getStockKey(row, mode, accountId);
 

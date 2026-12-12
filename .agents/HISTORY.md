@@ -5,3 +5,4 @@
 - [1-3: Broaden Manifest URL Match Patterns](HISTORY/1-3.md) — Expanded `manifest.json` `matches` to cover `/bestportfolio`, `/portfolio-management`, and `portfolio.moneycontrol.com`.
 - [2-1: V4 Portfolio Management API & Classic Accordion Cache](HISTORY/2-1.md) — Added V4 `stktable` + AJAX `transaction_history` support and Classic accordion XIRR cache.
 - [2-2: Expanded Tests & V4 `isStockRow` Fix](HISTORY/2-2.md) — Fixed `isStockRow` `TH` check for embedded `popstk_tble` and verified 17/17 tests passing.
+- [2-3: V4 Header Alignment & Hidden Column Fix](HISTORY/2-3.md) — Kept `status`/`FilterType` hidden (`!important`) and forced `XIRR` header `display: table-cell !important`.
